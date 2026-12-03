@@ -1,3 +1,4 @@
+import path from 'node:path';
 // lib/local-api/auth.mjs - Auth key untuk endpoint lokal /v1.
 //
 // Kompatibel dengan 9router: key dibaca dari Authorization: Bearer, x-api-key,
@@ -10,7 +11,7 @@ export const API_KEY_FILE = 'api-key.txt';
 
 export function readApiKey(dir) {
   try {
-    const raw = fs.readFileSync(dir + '\\' + API_KEY_FILE, 'utf8').trim();
+    const raw = fs.readFileSync(path.join(dir, API_KEY_FILE), 'utf8').trim();
     return /^[A-Za-z0-9_-]{16,}$/.test(raw) ? raw : null;
   } catch (e) { return null; }
 }
@@ -21,7 +22,7 @@ export function ensureApiKey(dir) {
   const key = crypto.randomBytes(32).toString('hex');
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(dir + '\\' + API_KEY_FILE, key + '\n', 'utf8');
+    fs.writeFileSync(path.join(dir, API_KEY_FILE), key + '\n', 'utf8');
   } catch (e) { /* abaikan */ }
   return key;
 }
