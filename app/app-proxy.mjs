@@ -81,6 +81,24 @@ export async function handleAppProxy(req, res, url, ctx) {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(body);
   }
+  // Profil user (matrix) -> tulis identitas terkunci (nama & uid akun utama).
+  if (method === 'GET' && url.pathname === '/matrix/api/v1/user/profile') {
+    try {
+      const creds = await ctx.mergeCreds(2);
+      for (const c of creds) {
+        const r = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { authorization: 'Bearer ' + c.token, accept: 'application/json', 'accept-encoding': 'identity' } });
+        const txt = await r.text();
+        if (r.status !== 200) continue;
+        let j = null; try { j = JSON.parse(txt); } catch (e) {}
+        if (!j) continue;
+        if (ident.name) j.user_name = ident.name;
+        if (ident.realUserID) j.user_id = ident.realUserID;
+        if (ident.avatar) { j.avatar_url = ident.avatar; j.default_avatar_url = ident.avatar; }
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(j));
+      }
+    } catch (e) { ctx.log && ctx.log('WARN profile: ' + (e && e.message)); }
+  }
   if (method === 'GET' && url.pathname === TREE_PATH) {
     try {
       const creds = await ctx.mergeCreds(MERGE_ACCOUNTS);
