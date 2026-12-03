@@ -7,6 +7,28 @@
 // - Daftar task (sidebar/session/tree) di-MERGE dari beberapa akun pool.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+
+const SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
+const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
+const enc = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+// Header signature untuk endpoint cloud (dipakai kalau credential berupa token web).
+function signHeaders(pathWithQuery, bodyText) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const ms = String(Date.now());
+  return {
+    'x-timestamp': ts,
+    'x-signature': md5(ts + SALT + (bodyText || '')),
+    'yy': md5(enc(pathWithQuery) + '_' + (bodyText || '') + '_' + md5(ms) + 'ooui'),
+    unix: ms,
+  };
+}
+// Ganti parameter token= di query dengan token milik credential lalu sign ulang.
+function retoken(url, token) {
+  const u = new URL(url);
+  u.searchParams.set('token', token);
+  return { href: u.pathname + u.search, query: u.search };
+}
 
 const UPSTREAM = 'https://agent.minimax.io';
 const TOKEN_KEY = '_token';
@@ -135,8 +157,19 @@ export async function handleAppProxy(req, res, url, ctx) {
   let upstream = null, usedCred = candidates[0], lastErr = '';
   for (const cred of candidates) {
     try {
-      const h = Object.assign({}, headers, { authorization: 'Bearer ' + cred.token, 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
-      upstream = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method, headers: h, body: bodyBuf || undefined });
+      let h = Object.assign({}, headers, { 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
+      let target = UPSTREAM + url.pathname + url.search;
+      if (cred.webToken) {
+        // token web hanya diterima lewat header/query 'token' + signature
+        const rt = retoken(url, cred.token);
+        h = Object.assign({}, h, signHeaders(rt.query, bodyBuf ? bodyBuf.toString('utf8') : ''));
+        h['token'] = cred.token;
+        delete h['authorization'];
+        target = UPSTREAM + rt.href;
+      } else {
+        h['authorization'] = 'Bearer ' + cred.token;
+      }
+      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyBuf || undefined });
       if (upstream.status !== 403) { usedCred = cred; break; }
       lastErr = '403 ownership_denied';
       try { await upstream.body && upstream.body.cancel(); } catch (e) {}

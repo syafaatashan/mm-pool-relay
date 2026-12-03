@@ -240,14 +240,32 @@ function recordSession(sid, email) {
 // ---------- Merge daftar task dari SELURUH akun pool (semua halaman) ----------
 const TREE_Q = '?client=desktop&device_platform=web&biz_id=3&app_id=3001&version_code=22201&timezone_offset=28800&is_desktop=1&desktop_version=3.1.19&sys_language=en&lang=en';
 let treeCache = { at: 0, sessions: [] };
+const TREE_SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
+const treeEnc = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+function treeSign(pq, body) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const ms = String(Date.now());
+  return { 'x-timestamp': ts, 'x-signature': md5(ts + TREE_SALT + (body || '')), 'yy': md5(treeEnc(pq) + '_' + (body || '') + '_' + md5(ms) + 'ooui'), unix: ms };
+}
 async function fetchTree(cred, maxPages) {
   const out = [];
   let cursor = '';
   for (let p = 0; p < maxPages; p++) {
-    const u = 'https://agent.minimax.io/minimax-cloud/api/v1/sidebar/session/tree' + TREE_Q + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    let h = { accept: 'application/json' };
+    let u = 'https://agent.minimax.io/minimax-cloud/api/v1/sidebar/session/tree' + TREE_Q + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    if (cred.webToken) {
+      const uu = new URL(u);
+      uu.searchParams.set('token', cred.token);
+      const pq = uu.pathname + uu.search;
+      h = Object.assign(h, treeSign(pq, ''));
+      h['token'] = cred.token;
+      u = 'https://agent.minimax.io' + pq;
+    } else {
+      h['Authorization'] = 'Bearer ' + cred.token;
+    }
     let j = null;
     try {
-      const r = await fetch(u, { headers: { Authorization: 'Bearer ' + cred.token, accept: 'application/json' } });
+      const r = await fetch(u, { headers: h });
       j = await r.json();
     } catch (e) { break; }
     if (!j) break;
