@@ -217,7 +217,16 @@ async function mergeCreds(n) {
 }
 async function ownerCred(sid) {
   const email = appSessions[sid];
-  if (!email) return null;
+  if (!email) {
+    // cari di akun tambahan (akun pribadi)
+    try {
+      const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
+      for (const [em, rec] of Object.entries(extra || {})) {
+        if (rec && rec.accessToken) { appSessions[sid] = em; saveAppSessions(); return { email: em, token: rec.accessToken }; }
+      }
+    } catch (e) {}
+    return null;
+  }
   const rec = poolMod.readPoolTokens(DIR)[email];
   if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > Date.now())) return { email, token: rec.accessToken };
   return null;
@@ -228,6 +237,67 @@ function recordSession(sid, email) {
     log('sesi cloud ' + sid + ' -> akun pool ' + String(email).slice(0, 4) + '***');
   }
 }
+// ---------- Merge daftar task dari SELURUH akun pool (semua halaman) ----------
+const TREE_Q = '?client=desktop&device_platform=web&biz_id=3&app_id=3001&version_code=22201&timezone_offset=28800&is_desktop=1&desktop_version=3.1.19&sys_language=en&lang=en';
+let treeCache = { at: 0, sessions: [] };
+async function fetchTree(cred, maxPages) {
+  const out = [];
+  let cursor = '';
+  for (let p = 0; p < maxPages; p++) {
+    const u = 'https://agent.minimax.io/minimax-cloud/api/v1/sidebar/session/tree' + TREE_Q + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    let j = null;
+    try {
+      const r = await fetch(u, { headers: { Authorization: 'Bearer ' + cred.token, accept: 'application/json' } });
+      j = await r.json();
+    } catch (e) { break; }
+    if (!j) break;
+    if (Array.isArray(j.sessions)) for (const s of j.sessions) out.push(s);
+    if (!j.has_more || !j.next_cursor || j.next_cursor === cursor) break;
+    cursor = j.next_cursor;
+  }
+  return out;
+}
+async function allTreeCreds() {
+  const toks = poolMod.readPoolTokens(DIR) || {};
+  const now = Date.now();
+  const list = [];
+  for (const [email, rec] of Object.entries(toks)) {
+    if (!rec || !rec.accessToken) continue;
+    if (rec.expiresAtMs && rec.expiresAtMs < now) continue;
+    list.push({ email, token: rec.accessToken });
+    if (list.length >= 80) break;
+  }
+  // Akun TAMBAHAN (mis. akun pribadi) juga ikut di-merge.
+  try {
+    const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
+    for (const [email, rec] of Object.entries(extra || {})) {
+      if (!rec || !rec.accessToken) continue;
+      if (rec.expiresAtMs && rec.expiresAtMs < now) continue;
+      list.unshift({ email, token: rec.accessToken, extra: true });
+    }
+  } catch (e) {}
+  const pc = await pinnedCred();
+  if (pc) list.unshift(pc);
+  return list;
+}
+async function mergeTree() {
+  if (Date.now() - treeCache.at < 180000 && treeCache.sessions.length) return treeCache.sessions;
+  const creds = await allTreeCreds();
+  const results = await Promise.all(creds.map((c) => fetchTree(c, Number(process.env.POOL_RELAY_TREE_PAGES || 30)).catch(() => [])));
+  const seen = new Set();
+  const sessions = [];
+  for (const arr of results) {
+    for (const s of arr) {
+      const id = String(((s || {}).session || {}).session_id || ((s || {}).session || {}).id || '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      sessions.push(s);
+    }
+  }
+  treeCache = { at: Date.now(), sessions };
+  log('merge tree: ' + sessions.length + ' task dari ' + creds.length + ' akun pool');
+  return sessions;
+}
 const APP_CTX = {
   log: (m) => log(m),
   fetchUpstream: (u, o) => fetch(u, o),
@@ -235,6 +305,7 @@ const APP_CTX = {
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
   mergeCreds: (n) => mergeCreds(n),
+  mergeTree: () => mergeTree(),
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
 };

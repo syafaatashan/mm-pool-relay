@@ -101,10 +101,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
   if (method === 'GET' && url.pathname === TREE_PATH) {
     try {
-      const creds = await ctx.mergeCreds(MERGE_ACCOUNTS);
-      const results = await Promise.all(creds.map((c) => ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { authorization: 'Bearer ' + c.token, accept: 'application/json', 'accept-encoding': 'identity' } }).then((x) => x.json().catch(() => null)).catch(() => null)));
-      const sessions = [];
-      for (const j of results) if (j && Array.isArray(j.sessions)) for (const s of j.sessions) sessions.push(s);
+      const sessions = await ctx.mergeTree();
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, sessions, has_more: false, next_cursor: null }));
     } catch (e) { ctx.log && ctx.log('WARN merge tree: ' + (e && e.message)); }
