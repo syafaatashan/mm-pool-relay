@@ -25,8 +25,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
-const DIST = process.env.POOL_RELAY_LIB || ROTATE;
+const ROTATE = path.join(HERE, '..', 'electron-rotate');
+const DIST = path.join(ROTATE, 'dist', 'main', 'modules', 'auth', 'rotate');
 const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
 const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
 const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
@@ -149,44 +149,95 @@ async function liveCredit(email, token) {
     return sum;
   } catch (e) { return null; }
 }
-async function appCred() {
-  if (appCredCache && appCredCache.token) {
-    // Cek kredit berkala: kalau akun yang dipakai nyaris habis, pindah ke akun pool lain.
-    const now = Date.now();
-    if (now - (appCredCache.checkedAt || 0) > 60000) {
-      appCredCache.checkedAt = now;
-      const left = await liveCredit(appCredCache.email, appCredCache.token);
-      if (left !== null) {
-        appCredCache.remaining = left;
-        if (left <= APP_MIN_CREDIT) {
-          log('kredit akun app ' + String(appCredCache.email).slice(0, 4) + '*** tinggal ' + left + ' -> pindah akun pool');
-          appCredCache = null;
-          try { fs.unlinkSync(path.join(DIR, 'app-proxy-account.json')); } catch (e) {}
-        }
-      }
-    }
-    if (appCredCache) return appCredCache;
-  }
+// Akun utama (identitas UI). Token kedaluwarsa DI-REFRESH, bukan diganti.
+async function pinnedCred() {
   const f = path.join(DIR, 'app-proxy-account.json');
+  let email = null;
+  try { email = JSON.parse(fs.readFileSync(f, 'utf8')).email; } catch (e) {}
+  if (!email) return null;
+  const rec = poolMod.readPoolTokens(DIR)[email];
+  if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > Date.now())) {
+    return { email, token: rec.accessToken };
+  }
+  // Paksa pool me-refresh HANYA akun ini (exclude akun lain).
+  const all = Object.keys(poolMod.readPoolTokens(DIR));
   try {
-    const st = JSON.parse(fs.readFileSync(f, 'utf8'));
-    const rec = poolMod.readPoolTokens(DIR)[st.email];
-    if (rec && rec.accessToken) {
-      // Token kedaluwarsa? Jangan dipakai ( Causes 401 -> riwayat ikut pindah).
-      // Lepas pin -> pool me-refresh token akun itu (histori task tetap ketemu).
-      const exp = Number(rec.expiresAtMs || 0);
-      if (!exp || exp - 60000 > Date.now()) {
-        appCredCache = { email: st.email, token: rec.accessToken, checkedAt: Date.now() };
-        return appCredCache;
-      }
-      log('token akun app ' + String(st.email).slice(0, 4) + '*** kedaluwarsa -> minta refresh');
-    }
+    const p = await poolMod.poolCredential(DIR, { exclude: all.filter((e) => e !== email), minCredit: 1, log: (m) => log(m) });
+    if (p && p.email === email) { log('token akun utama di-refresh: ' + email.slice(0, 4) + '***'); return { email: p.email, token: p.token }; }
+    log('akun utama tidak bisa di-refresh -> lanjut pakai akun pool (identitas UI tetap dikunci)');
   } catch (e) {}
+  return null;
+}
+async function appCred() {
+  if (appCredCache && appCredCache.token) return appCredCache;
+  const c = await pinnedCred();
+  if (c) { appCredCache = { email: c.email, token: c.token, checkedAt: Date.now() }; return appCredCache; }
   const p = await poolCred({ rotate: false });
   appCredCache = { email: p.email, token: p.token, checkedAt: Date.now() };
-  try { fs.writeFileSync(f, JSON.stringify({ email: p.email, ts: Date.now() }, null, 2), 'utf8'); } catch (e) {}
+  try { fs.writeFileSync(path.join(DIR, 'app-proxy-account.json'), JSON.stringify({ email: p.email, ts: Date.now() }, null, 2), 'utf8'); } catch (e) {}
   return appCredCache;
 }
+// Identitas yang ditampilkan UI (dikunci ke akun utama).
+const APP_IDENT_FILE = path.join(DIR, 'app-identity.json');
+let appIdentity = null;
+try { appIdentity = JSON.parse(fs.readFileSync(APP_IDENT_FILE, 'utf8')); } catch (e) {}
+async function appIdentityInfo() {
+  if (appIdentity && appIdentity.name) return appIdentity;
+  const c = await pinnedCred();
+  if (!c) return { name: 'MiniMax504995', userID: '', realUserID: '', avatar: '' };
+  try {
+    const r = await fetch('https://agent.minimax.io/v1/api/user/info?client=web&device_platform=web&biz_id=3&app_id=3001&version_code=22201', { headers: { Authorization: 'Bearer ' + c.token, accept: 'application/json' } });
+    const j = await r.json();
+    const ui = j && j.data && j.data.userInfo;
+    if (ui) {
+      appIdentity = { name: ui.name, userID: ui.userID || '', realUserID: ui.realUserID || '', avatar: (ui.avatarInfo && ui.avatarInfo.small) || ui.avatar || '', email: c.email };
+      try { fs.writeFileSync(APP_IDENT_FILE, JSON.stringify(appIdentity, null, 2), 'utf8'); } catch (e) {}
+    }
+  } catch (e) {}
+  return appIdentity || { name: 'MiniMax504995', userID: '', realUserID: '', avatar: '' };
+}
+// Kandidat akun pool untuk probing (cari pemilik sesi / merge daftar task).
+async function candidateCreds(n) {
+  const out = [];
+  const used = new Set(Object.values(appSessions));
+  const pinned = pinnedAppEmail(); if (pinned) used.add(pinned);
+  const minCredit = Number(process.env.POOL_RELAY_MIN_CREDIT || 20);
+  for (let i = 0; i < n; i++) {
+    const p = await poolMod.poolCredential(DIR, { exclude: [...used, ...out.map((x) => x.email)], minCredit, log: () => {} });
+    if (!p) break;
+    out.push({ email: p.email, token: p.token });
+  }
+  return out;
+}
+async function mergeCreds(n) {
+  const out = [];
+  const pc = await pinnedCred(); if (pc) out.push(pc);
+  out.push(...(await candidateCreds(n)));
+  return out;
+}
+async function ownerCred(sid) {
+  const email = appSessions[sid];
+  if (!email) return null;
+  const rec = poolMod.readPoolTokens(DIR)[email];
+  if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > Date.now())) return { email, token: rec.accessToken };
+  return null;
+}
+function recordSession(sid, email) {
+  if (!appSessions[sid]) {
+    appSessions[sid] = email; saveAppSessions();
+    log('sesi cloud ' + sid + ' -> akun pool ' + String(email).slice(0, 4) + '***');
+  }
+}
+const APP_CTX = {
+  log: (m) => log(m),
+  fetchUpstream: (u, o) => fetch(u, o),
+  identity: () => appIdentityInfo(),
+  poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
+  candidateCreds: (n) => candidateCreds(n),
+  mergeCreds: (n) => mergeCreds(n),
+  ownerCred: (sid) => ownerCred(sid),
+  recordSession: (sid, email) => recordSession(sid, email),
+};
 async function poolCredForSession(sid) {
   // Sesi cloud milik akun pool tertentu: pakai bearer pemilik sesi itu.
   const url = new URL('https://agent.minimax.io/minimax-cloud/api/v1/session/' + encodeURIComponent(sid));
@@ -289,17 +340,23 @@ async function handle(req, res) {
   // Status: akun pool yang dipakai app-proxy + sisa kreditnya (disamarkan).
   if (p === '/app-status') {
     const a = await appCred();
+    const ident = await appIdentityInfo();
     const left = a ? await liveCredit(a.email, a.token) : null;
+    const rank = poolMod.readPoolRanking(DIR) || [];
     return json(res, 200, {
+      lane: 'pool',
+      uiIdentity: ident.name || 'MiniMax504995',
+      uiIdentityLocked: true,
       appAccount: a ? String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1] : null,
       appRemainingCredit: left,
       switchWhenBelow: APP_MIN_CREDIT,
-      poolAccounts: (poolMod.readPoolRanking(DIR) || []).length,
-      poolTotalCredit: Math.round((poolMod.readPoolRanking(DIR) || []).reduce((a2, b2) => a2 + Number(b2.credit || 0), 0)),
+      poolAccounts: rank.length,
+      poolTotalCredit: Math.round(rank.reduce((a2, b2) => a2 + Number(b2.credit || 0), 0)),
       exhausted: Object.keys(poolMod.readPoolExhausted(DIR) || {}).length,
       apiRotate: API_ROTATE,
       apiAccountsUsed: usedPool.size,
       appSessionsMapped: Object.keys(appSessions).length,
+      mergeAccounts: Number(process.env.POOL_RELAY_MERGE_ACCOUNTS || 6),
     });
   }
 
@@ -555,19 +612,8 @@ async function handle(req, res) {
     return json(res, 200, { session_id: sid, messages: msgs.map((m) => ({ role: m.role, content: m.msg_content || '', thinking: m.thinking_content || '' })) });
   }
 
-  // Semua path lain -> APP ASLI https://agent.minimax.io (di-proxy, token pool di-inject).
-  return appProxy.handleAppProxy(req, res, url, appCredFor, log, async () => {
-    // akun pool dipakai habis -> lepas pin & pindah ke akun pool lain
-    try { fs.unlinkSync(path.join(DIR, 'app-proxy-account.json')); } catch (e) {}
-    appCredCache = null;
-    appProxy.resetIdentity();
-  }, (sid, email) => {
-    if (!appSessions[sid]) {
-      appSessions[sid] = email;
-      saveAppSessions();
-      log('sesi cloud ' + sid + ' -> akun ' + String(email).slice(0, 4) + '***');
-    }
-  });
+  // Semua path lain -> APP ASLI https://agent.minimax.io (Jalur Pool: identitas dikunci, kredit dari pool).
+  return appProxy.handleAppProxy(req, res, url, APP_CTX);
 }
 
 const server = http.createServer((req, res) => {
