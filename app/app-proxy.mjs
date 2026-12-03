@@ -152,6 +152,16 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
 
   const out = pickHeaders(upstream);
+  // 401 dari upstream (mis. endpoint cron yang tidak dimiliki akun pool) bikin app
+  // logout. Karena identitas UI dikunci, 401 dinetralkan jadi 200 kosong.
+  if (upstream.status === 401) {
+    try { await upstream.body && upstream.body.cancel(); } catch (e) {}
+    const neutral = JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, data: [], list: [], items: [] });
+    out['content-type'] = 'application/json; charset=utf-8';
+    out['content-length'] = Buffer.byteLength(neutral);
+    res.writeHead(200, out);
+    return res.end(neutral);
+  }
   if (isCreate && upstream.status === 200) {
     try {
       const txt = await upstream.text();
