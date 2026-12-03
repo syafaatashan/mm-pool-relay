@@ -1,0 +1,586 @@
+// pool-relay.mjs - Relay web untuk agent.minimax.io memakai credit POOL.
+//
+// FUNGSI
+//   1) Web chat (satu halaman) untuk agent MiniMax (Mavis cloud agent),
+//      bisa dibuka dari HP / laptop / desktop mana pun lewat tunnel.
+//   2) API kompatibel: POST /v1/messages (Anthropic) & POST /v1/chat/completions (OpenAI).
+//   3) Semua request ke server MiniMax ASLI (https://agent.minimax.io) memakai
+//      bearer dari POOL akun sendiri (1900+ akun, kredit terbesar lebih dulu).
+//
+// AUTENTIKASI
+//   Semua endpoint (kecuali /health) butuh API KEY POOL yang sudah kita buat:
+//     ~/.minimax-code-rotate/api-key.txt
+//   Header: x-api-key: <key>  |  Authorization: Bearer <key>  |  ?key=<key>
+//
+// JALAN
+//   node pool-relay.mjs            (port default 20260)
+//   set POOL_RELAY_PORT=8080
+//
+// CATATAN: tidak mengubah file app.asar; murni proses terpisah.
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
+const DIST = process.env.POOL_RELAY_LIB || ROTATE;
+const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
+const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
+const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
+const SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
+const AGENT_QUERY = '?client=desktop&device_platform=web&biz_id=3&app_id=3001&version_code=22201'
+  + '&timezone_offset=28800&is_desktop=1&desktop_version=3.1.19&sys_language=en&lang=en';
+
+const imp = (rel) => import(pathToFileURL(path.join(DIST, rel)).href);
+const poolMod = await imp(path.join('lib', 'local-api', 'pool.mjs'));
+const authMod = await imp(path.join('lib', 'local-api', 'auth.mjs'));
+const upstreamMod = await imp(path.join('lib', 'local-api', 'upstream.mjs'));
+const cloudPool = await import(pathToFileURL(path.join(DIST, 'lib', 'cloud-pool.cjs')).href);
+const appProxy = await import(pathToFileURL(path.join(HERE, 'app-proxy.mjs')).href);
+
+// API key klien relay. Bawaan: api-key.txt di state dir.
+// Override env dipakai untuk instance uji (mis. devtest) tanpa menyentuh key asli.
+const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
+const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
+const log = (m) => console.log(new Date().toISOString() + ' [pool-relay] ' + m);
+const mask = (e) => String(e || '').slice(0, 6) + '***';
+
+function signHeaders(pathWithQuery, bodyText) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const ms = String(Date.now());
+  const enc = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return {
+    'x-timestamp': ts,
+    'x-signature': md5(ts + SALT + (bodyText || '')),
+    'yy': md5(enc(pathWithQuery) + '_' + (bodyText || '') + '_' + md5(ms) + 'ooui'),
+    unix: ms,
+  };
+}
+
+// ---------- pool ----------
+const failedPool = new Set();
+const usedPool = new Set();          // akun yang sudah dipakai jalur API (mode rotasi)
+const API_ROTATE = String(process.env.POOL_RELAY_ROTATE || '1') !== '0';
+function pinnedAppEmail() {
+  try { return JSON.parse(fs.readFileSync(path.join(DIR, 'app-proxy-account.json'), 'utf8')).email || null; }
+  catch (e) { return null; }
+}
+const MIN_CREDIT = Number(process.env.POOL_RELAY_MIN_CREDIT || 20);
+let prefetched = null;        // kredensial akun berikutnya (sudah di-token-kan)
+let prefetchBusy = false;
+async function prefetchNext() {
+  const exclude = [...failedPool, ...usedPool];
+  const pinned = pinnedAppEmail();
+  if (pinned) exclude.push(pinned);
+  try {
+    const p = await poolMod.poolCredential(DIR, { exclude, minCredit: MIN_CREDIT, log: (m) => log(m) });
+    if (p) prefetched = p;
+  } catch (e) { /* diamkan */ }
+}
+function startPrefetch() {
+  if (prefetchBusy) return;
+  prefetchBusy = true;
+  prefetchNext().finally(() => { prefetchBusy = false; });
+}
+async function poolCred(opts) {
+  const rotate = opts && opts.rotate !== undefined ? !!opts.rotate : API_ROTATE;
+  if (rotate) {
+    // Akun berikutnya sudah di-login di background -> request ini cepat.
+    if (!prefetched) await prefetchNext();
+    if (!prefetched && usedPool.size) { usedPool.clear(); await prefetchNext(); }
+    if (!prefetched) {
+      const p0 = await poolMod.poolCredential(DIR, { exclude: [...failedPool], minCredit: MIN_CREDIT, log: (m) => log(m) });
+      if (!p0) throw new Error('tidak ada akun pool dengan kredit cukup');
+      return p0;
+    }
+    const p = prefetched; prefetched = null;
+    usedPool.add(p.email);
+    startPrefetch();
+    return p;
+  }
+  const exclude = [...failedPool];
+  // Akun milik app-proxy tidak boleh dipakai jalur API (hindari dobel pengurangan kredit).
+  const pinned = pinnedAppEmail();
+  if (pinned) exclude.push(pinned);
+  const p = await poolMod.poolCredential(DIR, { exclude, minCredit: MIN_CREDIT, log: (m) => log(m) });
+  if (!p) throw new Error('tidak ada akun pool dengan kredit cukup');
+  return p;
+}
+// Peta sesi app-proxy: session id -> akun pool pemilik.
+// Dipakai supaya task lama milik akun A tetap jalan di akun A walau
+// akun default (untuk task baru) sudah rotates ke akun B.
+const APP_SESS_FILE = path.join(DIR, 'app-proxy-sessions.json');
+let appSessions = {};
+try { appSessions = JSON.parse(fs.readFileSync(APP_SESS_FILE, 'utf8')) || {}; } catch (e) { appSessions = {}; }
+function saveAppSessions() {
+  try { fs.writeFileSync(APP_SESS_FILE, JSON.stringify(appSessions), 'utf8'); } catch (e) {}
+}
+function sidFromUrl(url) {
+  const m1 = url.pathname.match(/\/session\/([^/?]+)/);
+  const m2 = url.search.match(/[?&]session_id=([^&]+)/) || url.search.match(/[?&]sessionId=([^&]+)/);
+  const v = (m1 && m1[1]) || (m2 && m2[1]);
+  return v ? decodeURIComponent(v) : null;
+}
+async function appCredFor(url) {
+  const sid = url ? sidFromUrl(url) : null;
+  if (sid && appSessions[sid]) {
+    const rec = poolMod.readPoolTokens(DIR)[appSessions[sid]];
+    if (rec && rec.accessToken) return { email: appSessions[sid], token: rec.accessToken, sid, viaSession: true };
+  }
+  const a = await appCred();
+  return { email: a.email, token: a.token, sid, viaSession: false };
+}
+
+// Kredensial khusus app-proxy: satu akun pool yang DIPAKAI KONSISTEN
+// (agar sesi cloud milik akun itu tidak nyasar "session ownership denied").
+let appCredCache = null;
+const APP_MIN_CREDIT = Number(process.env.POOL_RELAY_APP_MIN_CREDIT || 50);
+async function liveCredit(email, token) {
+  try {
+    const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/credit/details?client=web',
+      { headers: { Authorization: 'Bearer ' + token, accept: 'application/json' } });
+    const j = await r.json();
+    const list = j.details || (j.data && j.data.details) || [];
+    let sum = 0;
+    for (const d of list) if (Number(d.credit_type) === 2) sum += Number(d.remaining_amount || 0);
+    return sum;
+  } catch (e) { return null; }
+}
+async function appCred() {
+  if (appCredCache && appCredCache.token) {
+    // Cek kredit berkala: kalau akun yang dipakai nyaris habis, pindah ke akun pool lain.
+    const now = Date.now();
+    if (now - (appCredCache.checkedAt || 0) > 60000) {
+      appCredCache.checkedAt = now;
+      const left = await liveCredit(appCredCache.email, appCredCache.token);
+      if (left !== null) {
+        appCredCache.remaining = left;
+        if (left <= APP_MIN_CREDIT) {
+          log('kredit akun app ' + String(appCredCache.email).slice(0, 4) + '*** tinggal ' + left + ' -> pindah akun pool');
+          appCredCache = null;
+          try { fs.unlinkSync(path.join(DIR, 'app-proxy-account.json')); } catch (e) {}
+        }
+      }
+    }
+    if (appCredCache) return appCredCache;
+  }
+  const f = path.join(DIR, 'app-proxy-account.json');
+  try {
+    const st = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const rec = poolMod.readPoolTokens(DIR)[st.email];
+    if (rec && rec.accessToken) {
+      // Token kedaluwarsa? Jangan dipakai ( Causes 401 -> riwayat ikut pindah).
+      // Lepas pin -> pool me-refresh token akun itu (histori task tetap ketemu).
+      const exp = Number(rec.expiresAtMs || 0);
+      if (!exp || exp - 60000 > Date.now()) {
+        appCredCache = { email: st.email, token: rec.accessToken, checkedAt: Date.now() };
+        return appCredCache;
+      }
+      log('token akun app ' + String(st.email).slice(0, 4) + '*** kedaluwarsa -> minta refresh');
+    }
+  } catch (e) {}
+  const p = await poolCred({ rotate: false });
+  appCredCache = { email: p.email, token: p.token, checkedAt: Date.now() };
+  try { fs.writeFileSync(f, JSON.stringify({ email: p.email, ts: Date.now() }, null, 2), 'utf8'); } catch (e) {}
+  return appCredCache;
+}
+async function poolCredForSession(sid) {
+  // Sesi cloud milik akun pool tertentu: pakai bearer pemilik sesi itu.
+  const url = new URL('https://agent.minimax.io/minimax-cloud/api/v1/session/' + encodeURIComponent(sid));
+  const auth = await cloudPool.resolveCloudAuth(url, {}, {});
+  if (auth && auth.accessToken) {
+    const rec = (await import(pathToFileURL(path.join(DIST, 'lib', 'local-api', 'pool.mjs')).href)).readPoolTokens(DIR);
+    void rec;
+    return { email: auth.email, token: auth.accessToken };
+  }
+  const p = await poolCred();
+  return { email: p.email, token: p.token };
+}
+
+// ---------- HTTP helpers ----------
+function cors(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-api-key, authorization');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+}
+function json(res, code, obj) {
+  cors(res);
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+async function bodyOf(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return Buffer.concat(chunks).toString('utf8');
+}
+function authorized(req, url) {
+  if (!API_KEY) return true;
+  return authMod.isAuthorized(req, API_KEY, url);
+}
+async function sseStart(res) {
+  cors(res);
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+}
+function sseSend(res, obj) {
+  res.write('data: ' + JSON.stringify(obj) + '\n\n');
+}
+
+// ---------- upstream: agent cloud ----------
+async function cloudGet(token, p) {
+  const url = 'https://agent.minimax.io' + p;
+  const headers = Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json' }, signHeaders(p, ''));
+  const res = await fetch(url, { headers });
+  const text = await res.text();
+  let json = null; try { json = JSON.parse(text); } catch (e) {}
+  return { status: res.status, json, text };
+}
+async function cloudPostJson(token, p, body) {
+  const url = 'https://agent.minimax.io' + p;
+  const text = JSON.stringify(body);
+  const headers = Object.assign({ Authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json' }, signHeaders(p, text));
+  const res = await fetch(url, { method: 'POST', headers, body: text });
+  const t2 = await res.text();
+  let json = null; try { json = JSON.parse(t2); } catch (e) {}
+  return { status: res.status, json, text: t2 };
+}
+async function cloudPost(token, p, body) {
+  const url = 'https://agent.minimax.io' + p;
+  const text = JSON.stringify(body);
+  const headers = Object.assign({ Authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'text/event-stream' }, signHeaders(p, text));
+  const res = await fetch(url, { method: 'POST', headers, body: text });
+  return { status: res.status, res, text };
+}
+
+// ================= ROUTES =================
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  const p = url.pathname;
+
+  if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); return res.end(); }
+
+  if (p === '/health') {
+    const rank = poolMod.readPoolRanking(DIR);
+    const exhausted = poolMod.readPoolExhausted(DIR);
+    return json(res, 200, {
+      ok: true, service: 'pool-relay', upstream: 'https://agent.minimax.io',
+      apiKeyConfigured: !!API_KEY, poolAccounts: rank.length,
+      poolExhausted: Object.keys(exhausted || {}).length,
+      poolTotalCredit: Math.round(rank.reduce((a, b) => a + Number(b.credit || 0), 0)),
+    });
+  }
+
+  // UI chat ringkas kita -> /chat (shell publik). Root '/' dipakai app ASLI.
+  if (p === '/chat' || p === '/chat/' || p === '/index.html') {
+    cors(res);
+    const html = fs.readFileSync(path.join(HERE, 'web', 'index.html'), 'utf8');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(html);
+  }
+  if (p === '/favicon.ico') { res.writeHead(204); return res.end(); }
+
+  // Status: akun pool yang dipakai app-proxy + sisa kreditnya (disamarkan).
+  if (p === '/app-status') {
+    const a = await appCred();
+    const left = a ? await liveCredit(a.email, a.token) : null;
+    return json(res, 200, {
+      appAccount: a ? String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1] : null,
+      appRemainingCredit: left,
+      switchWhenBelow: APP_MIN_CREDIT,
+      poolAccounts: (poolMod.readPoolRanking(DIR) || []).length,
+      poolTotalCredit: Math.round((poolMod.readPoolRanking(DIR) || []).reduce((a2, b2) => a2 + Number(b2.credit || 0), 0)),
+      exhausted: Object.keys(poolMod.readPoolExhausted(DIR) || {}).length,
+      apiRotate: API_ROTATE,
+      apiAccountsUsed: usedPool.size,
+      appSessionsMapped: Object.keys(appSessions).length,
+    });
+  }
+
+  // Gate API key hanya untuk endpoint milik relay; path app asli diteruskan.
+  if (appProxy.isReservedPath(p) && !authorized(req, url)) {
+    return json(res, 401, { error: { type: 'authentication_error', message: 'API key pool wajib (x-api-key / Authorization: Bearer / ?key=)' } });
+  }
+
+  // ---- model list (LLM endpoint) ----
+  if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
+    const now = Math.floor(Date.now() / 1000);
+    const models = ['MiniMax-M3.1-Flash', 'MiniMax-M3'];
+    return json(res, 200, { object: 'list', data: models.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })) });
+  }
+
+  // ---- Anthropic-compatible (LLM endpoint, streaming) ----
+  if (p === '/v1/messages' && req.method === 'POST') {
+    const raw = await bodyOf(req);
+    let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
+    const pool = await poolCred();
+    const upstreamBody = {
+      model: body.model || 'MiniMax-M3.1-Flash',
+      max_tokens: body.max_tokens || 1024,
+      messages: body.messages || [],
+      stream: body.stream === true,
+      ...(body.system ? { system: body.system } : {}),
+      ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+    };
+    const text = JSON.stringify(upstreamBody);
+    const headers = Object.assign({
+      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
+      accept: body.stream ? 'text/event-stream' : 'application/json',
+      'anthropic-version': '2023-06-01',
+    }, signHeaders('/mavis/api/v1/llm/v1/messages', text));
+    const upstream = await fetch('https://agent.minimax.io/mavis/api/v1/llm/v1/messages', { method: 'POST', headers, body: text });
+    if (!body.stream) {
+      cors(res);
+      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(await upstream.text());
+    }
+    await sseStart(res);
+    const reader = upstream.body.getReader(); const dec = new TextDecoder();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      res.write(dec.decode(value, { stream: true }));
+    }
+    res.write('data: [DONE]\n\n');
+    return res.end();
+  }
+
+  // ---- OpenAI-compatible shim ----
+  if (p === '/v1/chat/completions' && req.method === 'POST') {
+    const raw = await bodyOf(req);
+    let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
+    const msgs = (body.messages || []).map((m) => ({ role: m.role, content: m.content }));
+    const upstreamBody = {
+      model: body.model || 'MiniMax-M3.1-Flash',
+      max_tokens: body.max_tokens || 1024,
+      messages: msgs,
+      stream: body.stream === true,
+    };
+    const text = JSON.stringify(upstreamBody);
+    const headers = Object.assign({
+      Authorization: 'Bearer ' + (await poolCred()).token, 'content-type': 'application/json',
+      accept: body.stream ? 'text/event-stream' : 'application/json',
+    }, signHeaders('/mavis/api/v1/llm/v1/messages', text));
+    const upstream = await fetch('https://agent.minimax.io/mavis/api/v1/llm/v1/messages', { method: 'POST', headers, body: text });
+    if (!body.stream) {
+      const raw2 = await upstream.text();
+      let aj = null; try { aj = JSON.parse(raw2); } catch (e) {}
+      let textOut = '';
+      if (aj) {
+        if (Array.isArray(aj.content)) textOut = aj.content.map((c) => c.text || '').join('');
+        else if (typeof aj.content === 'string') textOut = aj.content;
+        else if (aj.choices && aj.choices[0]) textOut = (aj.choices[0].message || {}).content || '';
+      }
+      const usage = (aj && aj.usage) || {};
+      const openaiShape = {
+        id: 'chatcmpl-' + Date.now(),
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model || 'MiniMax-M3.1-Flash',
+        choices: [{ index: 0, message: { role: 'assistant', content: textOut }, finish_reason: 'stop' }],
+        usage: {
+          prompt_tokens: Number(usage.input_tokens || 0),
+          completion_tokens: Number(usage.output_tokens || 0),
+          total_tokens: Number(usage.total_tokens || 0),
+        },
+      };
+      cors(res);
+      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify(openaiShape));
+    }
+    await sseStart(res);
+    const reader = upstream.body.getReader(); const dec = new TextDecoder(); let buf = ''; let id = 'chatcmpl-' + Date.now();
+    const created = Math.floor(Date.now() / 1000);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n'); buf = parts.pop();
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith('data:')) continue;
+        const raw2 = line.slice(5).trim();
+        if (raw2 === '[DONE]') continue;
+        let j = null; try { j = JSON.parse(raw2); } catch (e) { continue; }
+        const d = j.delta || {};
+        const textOut = d.text || (j.content_block && j.content_block.text) || '';
+        if (!textOut) continue;
+        sseSend(res, { id, object: 'chat.completion.chunk', created, model: body.model || 'MiniMax-M3.1-Flash', choices: [{ index: 0, delta: { content: textOut }, finish_reason: null }] });
+      }
+    }
+    sseSend(res, { id, object: 'chat.completion.chunk', created, model: body.model || 'MiniMax-M3.1-Flash', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+    res.write('data: [DONE]\n\n');
+    return res.end();
+  }
+
+  // ---- AGENT CLOUD (Mavis) ----
+  if (p === '/api/agent/agent' && req.method === 'GET') {
+    const pool = await poolCred();
+    const r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
+    const agents = (r.json && r.json.agents) || [];
+    return json(res, 200, { account: mask(pool.email), agents: agents.map((a) => ({ name: a.name, display_name: a.display_name, description: a.description, avatar: a.avatar })) });
+  }
+
+  if (p === '/api/agent/session' && req.method === 'POST') {
+    const raw = await bodyOf(req);
+    let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
+    const pool = await poolCred();
+    const agentName = body.agent_name || body.agent;
+    let name = agentName;
+    if (!name) {
+      const r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
+      name = ((r.json && r.json.agents || [])[0] || {}).name;
+    }
+    if (!name) return json(res, 502, { error: { message: 'agent tidak ditemukan' } });
+    const r = await cloudPostJson(pool.token, '/minimax-cloud/api/v1/agent/' + encodeURIComponent(name) + '/session' + AGENT_QUERY, { title: body.title || ('relay-' + Date.now()) });
+    const sid = (r.json && r.json.session_id) || '';
+    if (sid) {
+      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
+      st.sessions = st.sessions || {};
+      st.sessions[sid] = pool.email;
+      fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
+    }
+    return json(res, 200, { session_id: sid, agent_name: name, account: mask(pool.email) });
+  }
+
+  if (p === '/api/agent/turn' && req.method === 'POST') {
+    const raw = await bodyOf(req);
+    let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
+    const sid = String(body.session_id || '');
+    if (!sid) return json(res, 400, { error: { message: 'session_id wajib' } });
+    const content = String(body.content || body.message || '');
+    let owner = null;
+    try {
+      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
+      owner = (st.sessions || {})[sid] || null;
+    } catch (e) {}
+    let token = null;
+    if (owner) {
+      const toks = poolMod.readPoolTokens(DIR);
+      const rec = toks[owner];
+      if (rec && rec.accessToken) token = rec.accessToken;
+    }
+    if (!token) {
+      const pool = await poolCred();
+      token = pool.token;
+      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
+      st.sessions = st.sessions || {}; st.sessions[sid] = pool.email;
+      fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
+    }
+    const agentName = body.agent_name || body.agent || '';
+    const p2 = '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message' + AGENT_QUERY;
+    const text = JSON.stringify({ content, sender: { session_id: sid, device_name: body.device_name || 'pool-relay', agent_name: agentName } });
+    const headers = Object.assign({ Authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'text/event-stream' }, signHeaders(p2, text));
+    // Timeout upstream: kalau server MiniMax tidak menutup stream, abort paksa.
+    const turnTimeout = Number(process.env.POOL_RELAY_TURN_TIMEOUT_MS || 150000);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), turnTimeout);
+    let upstream;
+    try {
+      upstream = await fetch('https://agent.minimax.io' + p2, { method: 'POST', headers, body: text, signal: ac.signal });
+    } catch (e) {
+      clearTimeout(timer);
+      log('ERROR upstream turn gagal: ' + ((e && e.message) || e));
+      return json(res, 502, { error: { message: 'upstream gagal: ' + ((e && e.message) || e) } });
+    }
+    await sseStart(res);
+    const reader = upstream.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    let finalMsg = false;   // sudah menerima pesan final assistant (type 2)
+    let sawFinish = false;  // sudah melihat chunk penanda finish
+    let lastActivity = Date.now();
+    const idleMs = Number(process.env.POOL_RELAY_TURN_IDLE_MS || 45000);
+    const graceMs = Number(process.env.POOL_RELAY_TURN_GRACE_MS || 10000);
+    const idleTimer = setInterval(() => {
+      // Setelah chunk finish, tunggu singkat untuk pesan final; lalu paksa tutup.
+      const limit = sawFinish ? graceMs : idleMs;
+      if (Date.now() - lastActivity > limit) {
+        log('WARN turn hening >' + limit + 'ms (finish=' + sawFinish + ') -> abort');
+        ac.abort();
+      }
+    }, 3000);
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        lastActivity = Date.now();
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n'); buf = parts.pop();
+        for (const part of parts) {
+          const line = part.trim();
+          if (!line) continue;
+          res.write(line + '\n\n');
+          if (line.startsWith('data:')) {
+            try {
+              const j = JSON.parse(line.slice(5).trim());
+              const ch = j && j.agent_message_chunk;
+              if (j && j.type === 6 && ch && (ch.finish === true || !!ch.finish_reason)) sawFinish = true;
+              if (j && j.type === 2 && j.agent_message && j.agent_message.role === 'assistant' && j.agent_message.msg_content) finalMsg = true;
+            } catch (e2) {}
+          }
+        }
+        // Server MiniMax tidak selalu menutup stream: tutup setelah pesan final masuk.
+        if (finalMsg) { if (buf.trim()) { res.write(buf); buf = ''; } break; }
+      }
+      if (buf.trim()) res.write(buf);
+    } catch (e) {
+      const aborted = ac.signal.aborted;
+      log('ERROR turn stream: ' + ((e && e.message) || e) + (aborted ? ' (timeout/abort)' : ''));
+      if (!finalMsg && !sawFinish) sseSend(res, { type: 'error', error: { message: aborted ? 'Timeout upstream. Silakan ulangi.' : ('Gagal: ' + ((e && e.message) || e)) } });
+    } finally {
+      clearTimeout(timer);
+      clearInterval(idleTimer);
+      try { ac.abort(); } catch (e3) {}
+    }
+    return res.end();
+  }
+
+  if (p === '/api/agent/history' && req.method === 'GET') {
+    const sid = url.searchParams.get('session') || '';
+    if (!sid) return json(res, 400, { error: { message: 'parameter session wajib' } });
+    let token = null;
+    try {
+      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
+      const owner = (st.sessions || {})[sid];
+      if (owner) { const rec = poolMod.readPoolTokens(DIR)[owner]; if (rec) token = rec.accessToken; }
+    } catch (e) {}
+    if (!token) token = (await poolCred()).token;
+    const r = await cloudGet(token, '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message?limit=50&client=desktop');
+    const msgs = (r.json && r.json.messages) || [];
+    return json(res, 200, { session_id: sid, messages: msgs.map((m) => ({ role: m.role, content: m.msg_content || '', thinking: m.thinking_content || '' })) });
+  }
+
+  // Semua path lain -> APP ASLI https://agent.minimax.io (di-proxy, token pool di-inject).
+  return appProxy.handleAppProxy(req, res, url, appCredFor, log, async () => {
+    // akun pool dipakai habis -> lepas pin & pindah ke akun pool lain
+    try { fs.unlinkSync(path.join(DIR, 'app-proxy-account.json')); } catch (e) {}
+    appCredCache = null;
+    appProxy.resetIdentity();
+  }, (sid, email) => {
+    if (!appSessions[sid]) {
+      appSessions[sid] = email;
+      saveAppSessions();
+      log('sesi cloud ' + sid + ' -> akun ' + String(email).slice(0, 4) + '***');
+    }
+  });
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    const msg = String((e && e.message) || e);
+    log('ERROR ' + msg);
+    if (!res.headersSent) json(res, 500, { error: { message: msg } });
+    else { try { res.end(); } catch (e2) {} }
+  });
+});
+server.listen(PORT, HOST, () => {
+  log('pool-relay listen di http://' + HOST + ':' + PORT);
+  log('api key pool: ' + (API_KEY ? 'terpasang (wajib untuk semua endpoint)' : 'TIDAK ADA - semua endpoint terbuka!'));
+  log('upstream: https://agent.minimax.io (server MiniMax asli)');
+  log('app asli   : / (proxy ke agent.minimax.io)   chat ringkas: /chat');
+});

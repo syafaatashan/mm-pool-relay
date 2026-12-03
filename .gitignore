@@ -1,0 +1,3 @@
+secrets/
+cloudflared-*.json
+*.log
