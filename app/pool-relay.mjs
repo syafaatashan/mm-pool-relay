@@ -581,6 +581,7 @@ const APP_CTX = {
   fetchUpstream: (u, o) => fetch(u, o),
   identity: () => appIdentityInfo(),
   platformToken: () => platformToken(),
+  m4Seed: () => m4Seed(),
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
   deviceCred: (k) => deviceCred(k),
@@ -1113,6 +1114,9 @@ async function handle(req, res) {
 
   // ---- seed M-Plan: daftarkan satu akun berbayar untuk melayani seluruh pool ----
   if (p === '/m4/seed' && req.method === 'POST') {
+    // WAJIB API key relay: relay ini publik (mode terbuka), jadi endpoint
+    // yang menulis kredensial ke state TIDAK boleh terbuka untuk siapa pun.
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/seed'));
     const raw = await bodyOf(req);
     let b = null; try { b = JSON.parse(raw); } catch (e) {}
     const email = String((b && b.email) || '').trim();

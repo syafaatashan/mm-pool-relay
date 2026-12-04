@@ -184,6 +184,15 @@ export async function handleAppProxy(req, res, url, ctx) {
   const bodyBuf = (method !== 'GET' && method !== 'HEAD') ? await readBody(req) : null;
   const sid = sidFrom(url);
   const isCreate = method === 'POST' && /\/session$/.test(url.pathname);
+  // ===== M-4 ROUTING =====
+  // Panggilan LLM dengan model MiniMax-M4 (dan peta entitlement) harus
+  // dilayani AKUN SEED yang punya langganan M-Plan. Akun pool biasa punya
+  // kredit type-2 tapi TIDAK punya M-Plan -> 402 insufficient_balance.
+  // Tanpa seed, request tetap jalan ke pool (perilaku lama).
+  const seed = (ctx.m4Seed ? await ctx.m4Seed() : null) || null;
+  const bodyText = bodyBuf ? bodyBuf.toString('utf8') : '';
+  const wantsM4 = /"model"\s*:\s*"MiniMax-M4"/i.test(bodyText) || /model=MiniMax-M4/i.test(url.search);
+  const isEntitlement = url.pathname === '/matrix/api/v1/commerce/get_membership_info';
 
   // Akun "sticky" per device (uuid/device_id) -> daftar agent & pembuatan sesi
   // harus konsisten, kalau tidak akan kena ownership_denied.
@@ -191,7 +200,11 @@ export async function handleAppProxy(req, res, url, ctx) {
     : (url.searchParams.get('device_id') ? 'did:' + url.searchParams.get('device_id') : null);
   const devCred = devKey ? await ctx.deviceCred(devKey) : null;
   let candidates = [];
-  if (sid) {
+  const seedCred = (seed && seed.accessToken) ? { email: String(seed.email || 'seed@m4'), token: seed.accessToken, gid: String(seed.gid || '') } : null;
+  if (seedCred && (wantsM4 || isEntitlement)) {
+    // M4 / entitlement -> hanya akun seed (punya M-Plan)
+    candidates.push(seedCred);
+  } else if (sid) {
     const owner = await ctx.ownerCred(sid);
     if (owner) candidates.push(owner);
     if (devCred) candidates.push(devCred);
@@ -212,6 +225,7 @@ export async function handleAppProxy(req, res, url, ctx) {
     try {
       let h = Object.assign({}, headers, { 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
       let target = UPSTREAM + url.pathname + url.search;
+      if (cred.gid) h['X-Group-Id'] = cred.gid;
       if (cred.webToken) {
         // token web hanya diterima lewat header/query 'token' + signature
         const rt = retoken(url, cred.token);
