@@ -662,6 +662,13 @@ function authorized(req, url) {
   if (!API_KEY) return false;
   return hasKey(req, url);
 }
+// Key API untuk panggilan loopback internal (mis. /m4/verify, /m4/status).
+// Di container Northflank file state lokal tidak ada -> pakai API_KEY in-memory
+// (dari env POOL_RELAY_API_KEY / secret). Di laptop, file state adalah fallback.
+function localApiKey() {
+  if (API_KEY) return API_KEY;
+  try { return fs.readFileSync(path.join(os.homedir(), '.minimax-code-rotate', 'api-key.txt'), 'utf8').trim(); } catch (e) { return ''; }
+}
 async function sseStart(res) {
   cors(res);
   res.writeHead(200, {
@@ -1326,6 +1333,9 @@ async function handle(req, res) {
   // ---- model list khusus jalur M4 (model yang dipaksakan) ----
   // ---- verifikasi manual M-Plan (server sendiri) ----
   if (p === '/m4/verify' && req.method === 'POST') {
+    // AUDIT 2026-12-05: endpoint ini memicu verifikasi ke MiniMax + mengubah state.
+    // Wajib API key / cookie sesi - jangan sampai bisa dipicu anonim.
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/verify'));
     const rank = (poolMod.readPoolRanking(DIR) || []).map((a) => a.email).filter(Boolean);
     const st = activator.readState();
     const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
@@ -1363,6 +1373,8 @@ async function handle(req, res) {
 
   // ---- status aktivasi M-Plan (server sendiri) ----
   if (p === '/m4/status' && req.method === 'GET') {
+    // AUDIT 2026-12-05: bocorkan state entitlemen/pin -> butuh API key.
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/status'));
     const st = activator.status();
     return json(res, 200, {
       activated: st.activated,
@@ -1444,6 +1456,8 @@ async function handle(req, res) {
 
   // ---- KONVERSI KREDIT type-2 -> type-1 (backend) ----
   if (p === '/relay/credits' && req.method === 'GET') {
+    // AUDIT 2026-12-05: membocorkan ledger kredit semua akun pool (73 akun / saldo).
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits'));
     return json(res, 200, { ok: true, service: 'pool-relay credit-converter', summary: creditService.summary() });
   }
   if (p === '/relay/credits/scan' && req.method === 'POST') {
@@ -1475,7 +1489,7 @@ async function handle(req, res) {
             const k2 = fs.readFileSync(path.join(os.homedir(), '.minimax-code-rotate', 'api-key.txt'), 'utf8').trim();
             const sr = await fetch('http://127.0.0.1:' + PORT + '/m4/seed', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': k2 }, body: JSON.stringify({ email: b.email, accessToken: b.accessToken, refreshToken: b.refreshToken || '', expiresAtMs: Number(b.expiresAtMs || 0), gid: b.gid || '' }) });
             seeded = { status: sr.status, body: (await sr.text()).slice(0, 160) };
-            const vr = await fetch('http://127.0.0.1:' + PORT + '/m4/verify', { method: 'POST' });
+            const vr = await fetch('http://127.0.0.1:' + PORT + '/m4/verify', { method: 'POST', headers: { 'x-api-key': localApiKey() } });
             verified = { status: vr.status, body: (await vr.text()).slice(0, 200) };
             const lr = await fetch('http://127.0.0.1:' + PORT + '/m4/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ max_tokens: 256, messages: [{ role: 'user', content: 'Balas satu kata: ok.' }] }) });
             liveTest = { status: lr.status, body: (await lr.text()).slice(0, 300) };
@@ -1483,7 +1497,7 @@ async function handle(req, res) {
         }
       }
     }
-    const m4 = await fetch('http://127.0.0.1:' + PORT + '/m4/status').then((x) => x.json()).catch(() => null);
+    const m4 = await fetch('http://127.0.0.1:' + PORT + '/m4/status', { headers: { 'x-api-key': localApiKey() } }).then((x) => x.json()).catch(() => null);
     return json(res, 200, { ok: true, results: results, seeded: seeded, activated: verified, liveTest: liveTest, m4: m4, summary: creditService.summary() });
   }
 
@@ -1510,6 +1524,8 @@ async function handle(req, res) {
 
   // ---- FITUR OWNER: konversi type-2 -> type-1 (d luar jalur resmi) ----
   if (p === '/m4/budget' && req.method === 'GET') {
+    // AUDIT 2026-12-05: engine + ledger (saldo pool) bocor tanpa key.
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/budget'));
     return json(res, 200, { ok: true, engine: creditEngine.summary(), ledger: creditService.summary() });
   }
   if (p === '/m4/convert/owner' && req.method === 'POST') {
@@ -1527,6 +1543,8 @@ async function handle(req, res) {
 
   // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
   if (p === '/relay/status' && req.method === 'GET') {
+    // AUDIT 2026-12-05: bocorkan mode/seed/rules internals relay.
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/status'));
     const seed = await m4Seed();
     const rl = rules.get();
     const st = activator.status();
