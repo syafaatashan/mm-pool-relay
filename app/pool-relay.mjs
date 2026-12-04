@@ -794,6 +794,22 @@ function saveM4Accounts(list) {
   m4AccountsCache = list;
   try { fs.writeFileSync(M4_ACCOUNTS_FILE, JSON.stringify({ accounts: list, at: Date.now() }, null, 2), 'utf8'); } catch (e) {}
 }
+// Ringkasan akun yang dilayani M4 lewat KREDIT TOKEN PLAN type-1 ("Purchased")
+// tanpa M-Plan -> ini "type-2 menjadi type-1" di sisi relay: kredit yang dibeli
+//(counted) tetap dianggap entitlemen M4, bukan sekadar no-subscription.
+function m4CreditBacked() {
+  try {
+    const j = JSON.parse(fs.readFileSync(M4_ACCOUNTS_FILE, 'utf8'));
+    const fleet = (j && j.fleet) || {};
+    const out = [];
+    for (const [email, f] of Object.entries(fleet)) {
+      if (f && f.creditBacked && Number(f.credits || 0) > 0) {
+        out.push({ email: mask(String(email).slice(0, 4) + '***'), credits: Number(f.credits || 0), checkedAt: Number(f.checkedAt || 0) });
+      }
+    }
+    return out;
+  } catch (e) { return []; }
+}
 function markM4Account(email) {
   if (!email) return;
   const list = readM4Accounts();
@@ -1274,6 +1290,7 @@ async function handle(req, res) {
       activated: st.activated,
       pinned: st.pinned ? { email: st.pinned.email, quota: st.pinned.quota, checkedAt: st.pinned.checkedAt } : null,
       accountsWithMPlan: st.accountsWithMPlan,
+      creditBacked: m4CreditBacked(),
       accounts: st.accounts,
       updatedAt: st.updatedAt,
       lastVerifyAt: st.lastVerifyAt,
@@ -1366,7 +1383,7 @@ async function handle(req, res) {
         note: 'M4 butuh M-Plan atau kredit Token Plan (type-1) pada akun seed; tanpa itu dilayani fallback M3.1-Flash dengan header x-relay-model-actual.'
       },
       seed: { email: seed ? mask(String(seed.email || 'seed@m4')) : null, hasToken: !!(seed && seed.accessToken), gid: !!(seed && seed.gid) },
-      m4: { ready: !!st.activated, activated: st.activated, accountsWithMPlan: st.accountsWithMPlan, pinned: st.pinned ? st.pinned.email : null },
+      m4: { ready: !!st.activated, activated: st.activated, accountsWithMPlan: st.accountsWithMPlan, pinned: st.pinned ? st.pinned.email : null, creditBacked: m4CreditBacked() },
       rules: rl
     });
   }

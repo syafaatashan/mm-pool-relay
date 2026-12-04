@@ -122,6 +122,38 @@ export function createActivator(opts) {
     }
   }
 
+  // ---------- KREDIT TOKEN PLAN (type-1 "Purchased") ----------
+  // Satu-satunya dompet yang membayar M4 TANPA M-Plan (docs MiniMax:
+  // "Credits can be purchased separately and used without an M Plan subscription").
+  // Type-2 (check-in harian) hanya menutup M3.1-Flash -> tidak bisa dipakai M4.
+  async function creditsOf(token, gid) {
+    try {
+      const p = '/backend/account/token_plan_credit';
+      const h = Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.17' }, signHeaders(p, ''));
+      if (gid) h['X-Group-Id'] = gid;
+      const r = await fetch(PLATFORM_ORIGIN + p, { headers: h, method: 'GET' });
+      const t = await r.text();
+      let j = null; try { j = JSON.parse(t); } catch (e) {}
+      return {
+        total: Number((j && j.total_credits) || 0),
+        remaining: Number((j && j.remaining_credits) || 0),
+        creditFirst: !!(j && j.enable_credit_first_for_high_cost),
+        fallback: !!(j && j.token_plan_credit_fallback_enabled),
+      };
+    } catch (e) { return { total: 0, remaining: 0, error: String((e && e.message) || e).slice(0, 100) }; }
+  }
+  // Nyalakan flag agar request M4 benar-benar menarik dari kredit type-1.
+  async function armCreditFlags(token, gid) {
+    for (const p of ['/backend/account/token_plan_credit/credit_first_for_high_cost', '/backend/account/token_plan_credit/fallback']) {
+      try {
+        const body = JSON.stringify({ enabled: true });
+        const h = Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'MiniMax Code/3.1.17' }, signHeaders(p, body));
+        if (gid) h['X-Group-Id'] = gid;
+        await fetch(PLATFORM_ORIGIN + p, { headers: h, method: 'PUT', body });
+      } catch (e) {}
+    }
+  }
+
   async function refreshOAuth(email, refreshToken) {
     try {
       const body = new URLSearchParams({
@@ -175,7 +207,11 @@ export function createActivator(opts) {
       const f = fleet[email];
       if (!f) continue;
       if (f.quarantinedUntil && f.quarantinedUntil > now) continue;
-      if (f.noSubscription) continue;
+      if (f.noSubscription && !(f.creditBacked && Number(f.credits || 0) > 0)) continue;
+      if (f.creditBacked && Number(f.credits || 0) > 0) {
+        live.push({ email, score: 900 + Math.min(99, Number(f.credits || 0) / 1000), lastUsed: f.lastUsed || 0, f });
+        continue;
+      }
       if (f.weeklyPct === 0 && !f.unlimited) continue;
       const score = f.unlimited ? 1000 : (f.weeklyPct === null || f.weeklyPct === undefined ? 1 : f.weeklyPct);
       live.push({ email, score, lastUsed: f.lastUsed || 0, f });
@@ -211,7 +247,22 @@ export function createActivator(opts) {
         });
         log('M-Plan aktif: ' + mask(email) + ' weekly=' + q.weeklyPct + '% interval=' + q.intervalPct + '%' + (q.unlimited ? ' unlimited' : ''));
       } else {
-        fleet[email] = Object.assign({}, fleet[email] || {}, { checkedAt: Date.now(), hasQuota: false });
+        // Tidak ada kuota M-Plan. TAPI kalau akun punya KREDIT TOKEN PLAN type-1
+        // ("Purchased"), kredit itu yang membayar M4 -> tetap layak jadi kandidat.
+        const cr = await creditsOf(tok, gid);
+        if (cr.total > 0) {
+          await armCreditFlags(tok, gid);
+          found.push({ email, quota: { active: true, hasQuota: true, weeklyPct: null, intervalPct: null, unlimited: false, modelName: 'credit-type1', creditBacked: true, credits: cr.total, code: 0, msg: 'credit-backed' } });
+          const prev = fleet[email] || {};
+          fleet[email] = Object.assign({}, prev, {
+            weeklyPct: null, intervalPct: null, unlimited: false, modelName: 'credit-type1',
+            checkedAt: Date.now(), noSubscription: false, hasQuota: true,
+            creditBacked: true, credits: cr.total, creditCheckedAt: Date.now(), quarantinedUntil: 0,
+          });
+          log('M4 via KREDIT type-1: ' + mask(email) + ' total_credits=' + cr.total);
+        } else {
+          fleet[email] = Object.assign({}, fleet[email] || {}, { checkedAt: Date.now(), hasQuota: false });
+        }
       }
     }
     found.sort((a, b) => (b.quota.weeklyPct || 0) - (a.quota.weeklyPct || 0));
@@ -243,8 +294,8 @@ export function createActivator(opts) {
     for (const email of (st.accounts || [])) {
       if (out.length >= 8) break;
       const f = fleet[email];
-      if (f && f.noSubscription) continue;
-      if (f && !f.unlimited && f.weeklyPct === 0) continue;
+      if (f && f.noSubscription && !(f.creditBacked && Number(f.credits || 0) > 0)) continue;
+      if (f && !(f.creditBacked && Number(f.credits || 0) > 0) && !f.unlimited && f.weeklyPct === 0) continue;
       if (f && f.quarantinedUntil && f.quarantinedUntil > nowMs) continue;
       const tok = await freshToken(email);
       if (tok) add(email, tok);
@@ -279,16 +330,26 @@ export function createActivator(opts) {
       f.noSubscription = false;
       if (f.weeklyPct !== null && f.weeklyPct !== undefined) f.weeklyPct = 0;
     } else if (noSubscription) {
-      // tidak punya langganan M-Plan -> jangan dikarantina, jangan dipaksa weeklyPct=0
-      f.lastError = 'no-subscription';
-      f.noSubscription = true;
-      f.hasQuota = false;
+      if (f.creditBacked && Number(f.credits || 0) > 0) {
+        // 402 = kredit type-1 habis -> karantina singkat, JANGAN tandai no-subscription
+        f.lastError = 'credits-exhausted';
+        f.noSubscription = false;
+        f.hasQuota = true;
+        f.credits = 0;
+        f.quarantinedUntil = Date.now() + 10 * 60 * 1000;
+      } else {
+        // tidak punya langganan M-Plan -> jangan dikarantina, jangan dipaksa weeklyPct=0
+        f.lastError = 'no-subscription';
+        f.noSubscription = true;
+        f.hasQuota = false;
+      }
     } else if (status === 401) {
       f.lastError = 'token-invalid';
       f.noSubscription = false;
     } else if (status === 200) {
       f.lastError = '';
       f.noSubscription = false;
+      if (f.creditBacked) f.credits = Math.max(0, Number(f.credits || 0) - 1);
       if (!f.unlimited && f.weeklyPct !== null && f.weeklyPct !== undefined) {
         f.weeklyPct = Math.max(0, f.weeklyPct - 1);
       }
