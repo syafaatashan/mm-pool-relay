@@ -100,10 +100,25 @@ export function createCreditService(opts) {
     const out = { email: mask(email), type1: 0, type2: 0, type2Records: 0, cash: 0, voucher: 0, credit: 0, available: 0, at: Date.now(), error: null };
     const tpc = J((await hit(PLATFORM, 'GET', '/backend/account/token_plan_credit', null, token, gid)).txt);
     if (tpc) { out.type1 = Number(tpc.total_credits || 0); out.cf = !!tpc.enable_credit_first_for_high_cost; out.fb = !!tpc.token_plan_credit_fallback_enabled; }
+    // Baris batch ASLI (granted_at_ms + expire_at_ms) disimpan supaya gerbang relay
+    // bisa menyajikan ledger dengan masa berlaku yang jujur.
+    const rowOf = (d) => ({
+      granted_at_ms: Number(d.granted_at_ms || 0),
+      expire_at_ms: (d.expire_at_ms === undefined || d.expire_at_ms === null) ? null : Number(d.expire_at_ms || 0),
+      granted_amount: String(d.granted_amount || '0.00'),
+      remaining_amount: String(d.remaining_amount || '0.00'),
+      consumed_amount: String(d.consumed_amount || '0.00'),
+    });
     const det = J((await hit(AGENT, 'GET', '/minimax-cloud/api/v1/credit/details?credit_type=2&page_size=100', null, token, '')).txt);
     if (det && Array.isArray(det.details)) {
       out.type2Records = det.details.length;
       out.type2 = det.details.reduce((s, d) => s + Number(d.remaining_amount || 0), 0);
+      out.type2Rows = det.details.map(rowOf);
+    }
+    const det1 = J((await hit(AGENT, 'GET', '/minimax-cloud/api/v1/credit/details?credit_type=1&page_size=100', null, token, '')).txt);
+    if (det1 && Array.isArray(det1.details)) {
+      out.type1Records = det1.details.length;
+      out.type1Rows = det1.details.map(rowOf);
     }
     const w = J((await hit(PLATFORM, 'GET', '/account/query_balance', null, token, gid)).txt);
     if (w && w.base_resp && w.base_resp.status_code === 0) {

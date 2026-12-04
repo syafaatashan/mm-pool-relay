@@ -62,6 +62,32 @@ const authMod = await imp(path.join('lib', 'local-api', 'auth.mjs'));
 const upstreamMod = await imp(path.join('lib', 'local-api', 'upstream.mjs'));
 const cloudPool = await import(pathToFileURL(path.join(DIST, 'lib', 'cloud-pool.cjs')).href);
 const appProxy = await import(pathToFileURL(path.join(HERE, 'app-proxy.mjs')).href);
+// Lapis gerbang kredit MiniMax (mirror server-side) - semua state REAL dari ledger.
+const gateMod = await import(pathToFileURL(path.join(HERE, 'm4-gate.mjs')).href);
+let gateInst = null;
+function creditGate() {
+  if (!gateInst) {
+    gateInst = gateMod.createGate({
+      dir: DIR,
+      log: (m) => log('gate: ' + m),
+      mask: (s) => mask(s),
+      rules: rules,
+    });
+  }
+  return gateInst;
+}
+// Batch upstream read-through ke akun seed (baris ASLI MiniMax, expire_at_ms asli).
+async function seedBatches(ct) {
+  const seed = await m4Seed();
+  if (!seed || !seed.accessToken) return [];
+  try {
+    const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/credit/details?credit_type=' + ct + '&page_size=100', {
+      headers: { Authorization: 'Bearer ' + seed.accessToken, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.77' },
+    });
+    const j = await r.json().catch(() => null);
+    return (j && Array.isArray(j.details)) ? j.details : [];
+  } catch (e) { return []; }
+}
 
 // API key klien relay. Bawaan: api-key.txt di state dir.
 // Override env dipakai untuk instance uji (mis. devtest) tanpa menyentuh key asli.
@@ -1541,6 +1567,13 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, pledged: n, engine: creditEngine.summary() });
   }
 
+  // ---- LAPIS GERBANG: ringkasan gate untuk operator ----
+  if (p === '/relay/gate' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/gate'));
+    const g = creditGate();
+    return json(res, 200, { ok: true, gate: g.decision(), tokenPlanCredit: g.tokenPlanCredit(), creditType1: await g.creditDetails(1, 1, 5), creditType2: await g.creditDetails(2, 1, 5) });
+  }
+
   // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
   if (p === '/relay/status' && req.method === 'GET') {
     // AUDIT 2026-12-05: bocorkan mode/seed/rules internals relay.
@@ -1764,6 +1797,27 @@ async function handle(req, res) {
     const r = await cloudGet(token, '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message?limit=50&client=desktop');
     const msgs = (r.json && r.json.messages) || [];
     return json(res, 200, { session_id: sid, messages: msgs.map((m) => ({ role: m.role, content: m.msg_content || '', thinking: m.thinking_content || '' })) });
+  }
+
+  // ---- LAPIS GERBANG KREDIT (miniMax server-side, dilayani relay) ----
+  // GET /backend/account/token_plan_credit  -> objek Token Plan credit
+  // GET /minimax-cloud/api/v1/credit/details?credit_type=N -> ledger kredit
+  // Prefix /__platform (dipakai injector untuk platform.minimax.io) ikut ditangani.
+  {
+    let gp = p;
+    let isPlatformPrefixed = false;
+    if (gp.startsWith('/__platform/')) { gp = gp.slice('/__platform'.length); isPlatformPrefixed = true; }
+    if (gp === '/backend/account/token_plan_credit' && req.method === 'GET') {
+      const g = creditGate();
+      return json(res, 200, g.tokenPlanCredit());
+    }
+    if (gp === '/minimax-cloud/api/v1/credit/details' && req.method === 'GET') {
+      const g = creditGate();
+      const q = new URL(req.url, 'http://x').searchParams;
+      const body = await g.creditDetails(q.get('credit_type'), q.get('page_number'), q.get('page_size'), seedBatches);
+      if (isPlatformPrefixed) body.relay_gate = Object.assign({}, body.relay_gate, { path: '/__platform/minimax-cloud/api/v1/credit/details' });
+      return json(res, 200, body);
+    }
   }
 
   // Semua path lain -> APP ASLI https://agent.minimax.io (Jalur Pool: identitas dikunci, kredit dari pool).
