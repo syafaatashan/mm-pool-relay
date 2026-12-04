@@ -25,7 +25,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROTATE = path.join(HERE, '..', 'electron-rotate');
+const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
 // Lokasi modul pool: default ke folder electron-rotate (mode lokal),
 // atau POOL_RELAY_LIB (mode container Northflank: /app/lib).
 // Satu file untuk dua tempat -> tidak ada lagi file yang tertimpa saat deploy.
@@ -45,6 +45,9 @@ const AGENT_QUERY = '?client=desktop&device_platform=web&biz_id=3&app_id=3001&ve
 // CATATAN BIAYA: M4 dibayar dari kuota M-Plan (weekly limit), BUKAN credit type2 pool.
 // Akun pool biasa membalas 402 insufficient_balance untuk M4 (lihat logs/scan-m4-accounts.mjs).
 const M4_MODEL = 'MiniMax-M4';
+// Origin endpoint LLM. Override (POOL_RELAY_LLM_ORIGIN) dipakai untuk uji lokal
+// dengan mock server; default tetap server MiniMax asli.
+const LLM_ORIGIN = process.env.POOL_RELAY_LLM_ORIGIN || 'https://agent.minimax.io';
 const DEFAULT_MODEL = 'MiniMax-M3.1-Flash';
 const MODEL_LIST = ['MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3'];
 
@@ -77,6 +80,23 @@ function signHeaders(pathWithQuery, bodyText) {
 // ---------- pool ----------
 const failedPool = new Set();
 const usedPool = new Set();          // akun yang sudah dipakai jalur API (mode rotasi)
+// Akun yang balas 401 (token dicabut/mati) - dikeluarkan dari rotasi sementara.
+const badAccounts = new Map();     // email -> waktu
+const BAD_TTL_MS = Number(process.env.POOL_RELAY_BAD_ACCOUNT_TTL_MS || 20 * 60 * 1000);
+function markBadAccount(email) {
+  if (email) badAccounts.set(email, Date.now());
+}
+function badList() {
+  const now = Date.now();
+  for (const [e, t] of badAccounts) if (now - t > BAD_TTL_MS) badAccounts.delete(e);
+  return [...badAccounts.keys()];
+}
+// Error paling informatif: 400/402 (level request/dana) lebih berguna dari 401/403 (level akun).
+function betterError(oldErr, newErr) {
+  if (!oldErr) return newErr;
+  const accLevel = (s) => s === 401 || s === 403;
+  return (accLevel(oldErr.status) && !accLevel(newErr.status)) ? newErr : oldErr;
+}
 const API_ROTATE = String(process.env.POOL_RELAY_ROTATE || '1') !== '0';
 function pinnedAppEmail() {
   try { return JSON.parse(fs.readFileSync(path.join(DIR, 'app-proxy-account.json'), 'utf8')).email || null; }
@@ -86,7 +106,7 @@ const MIN_CREDIT = Number(process.env.POOL_RELAY_MIN_CREDIT || 20);
 let prefetched = null;        // kredensial akun berikutnya (sudah di-token-kan)
 let prefetchBusy = false;
 async function prefetchNext() {
-  const exclude = [...failedPool, ...usedPool];
+  const exclude = [...failedPool, ...usedPool, ...badList()];
   const pinned = pinnedAppEmail();
   if (pinned) exclude.push(pinned);
   try {
@@ -106,7 +126,7 @@ async function poolCred(opts) {
     if (!prefetched) await prefetchNext();
     if (!prefetched && usedPool.size) { usedPool.clear(); await prefetchNext(); }
     if (!prefetched) {
-      const p0 = await poolMod.poolCredential(DIR, { exclude: [...failedPool], minCredit: MIN_CREDIT, log: (m) => log(m) });
+      const p0 = await poolMod.poolCredential(DIR, { exclude: [...failedPool, ...usedPool, ...badList()], minCredit: MIN_CREDIT, log: (m) => log(m) });
       if (!p0) throw new Error('tidak ada akun pool dengan kredit cukup');
       return p0;
     }
@@ -115,7 +135,7 @@ async function poolCred(opts) {
     startPrefetch();
     return p;
   }
-  const exclude = [...failedPool];
+  const exclude = [...failedPool, ...badList()];
   // Akun milik app-proxy tidak boleh dipakai jalur API (hindari dobel pengurangan kredit).
   const pinned = pinnedAppEmail();
   if (pinned) exclude.push(pinned);
@@ -562,6 +582,37 @@ async function m4Candidates() {
   for (const a of (poolMod.readPoolRanking(DIR) || [])) { if (out.length >= lim) break; const t = tokenOf(a.email); if (t) push(t); }
   return out;
 }
+// POST upstream (jalur normal /v1/*) dengan rotasi akun:
+// 401 (token invalid) / 402 (kredit habis) / 403 -> pindah ke akun pool berikutnya.
+async function poolUpstream(path, upstreamBody) {
+  const lim = Number(process.env.POOL_RELAY_LLM_TRY || 3);
+  const text = JSON.stringify(upstreamBody);
+  let last = null;
+  for (let i = 0; i < lim; i++) {
+    let pool = null;
+    try { pool = await poolCred(); }
+    catch (e) { return { status: 502, res: null, text: JSON.stringify({ error: { message: 'tidak ada akun pool dengan kredit cukup' } }), account: null }; }
+    if (!pool) return { status: 502, res: null, text: JSON.stringify({ error: { message: 'tidak ada akun pool dengan kredit cukup' } }), account: null };
+    const headers = Object.assign({
+      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
+      accept: upstreamBody.stream ? 'text/event-stream' : 'application/json',
+      'anthropic-version': '2023-06-01',
+    }, signHeaders(path, text));
+    let res = null;
+    try { res = await fetch(LLM_ORIGIN + path, { method: 'POST', headers, body: text }); }
+    catch (e) { last = { status: 502, res: null, text: JSON.stringify({ error: { message: 'upstream gagal: ' + ((e && e.message) || e) } }), account: pool.email }; continue; }
+    if ([401, 402, 403].includes(res.status)) {
+      const t = await res.text();
+      last = betterError(last, { status: res.status, res: null, text: t, account: pool.email });
+      // 401 = token dicabut -> jangan dipakai lagi selama TTL
+      if (res.status === 401) markBadAccount(pool.email);
+      log('LLM akun ' + mask(pool.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
+      continue;
+    }
+    return { status: res.status, res, text: '', account: pool.email };
+  }
+  return last || { status: 502, res: null, text: '', account: null };
+}
 // POST upstream M4 dengan rotasi akun: 401/402/403 -> coba akun berikutnya.
 // Body error upstream diteruskan ke klien supaya alasan (mis. 402) terlihat.
 async function m4Upstream(path, upstreamBody, candidates) {
@@ -575,11 +626,12 @@ async function m4Upstream(path, upstreamBody, candidates) {
       'anthropic-version': '2023-06-01',
     }, signHeaders(path, text));
     let res;
-    try { res = await fetch('https://agent.minimax.io' + path, { method: 'POST', headers, body: text }); }
+    try { res = await fetch(LLM_ORIGIN + path, { method: 'POST', headers, body: text }); }
     catch (e) { log('M4 upstream gagal: ' + ((e && e.message) || e)); continue; }
     if ([401, 402, 403].includes(res.status)) {
       const t = await res.text();
-      last = { status: res.status, res: null, text: t, account: cred.email };
+      last = betterError(last, { status: res.status, res: null, text: t, account: cred.email });
+      if (res.status === 401) markBadAccount(cred.email);
       log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;
     }
@@ -616,14 +668,14 @@ async function handleAnthropic(req, res, opts) {
     }
     upstream = r.res;
   } else {
-    const pool = await poolCred();
-    const text = JSON.stringify(upstreamBody);
-    const headers = Object.assign({
-      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
-      accept: body.stream ? 'text/event-stream' : 'application/json',
-      'anthropic-version': '2023-06-01',
-    }, signHeaders(upath, text));
-    upstream = await fetch('https://agent.minimax.io' + upath, { method: 'POST', headers, body: text });
+    const r = await poolUpstream(upath, upstreamBody);
+    if (!r.res) {
+      const t = r.text || JSON.stringify({ error: { message: 'semua akun pool gagal' } });
+      cors(res);
+      res.writeHead(r.status || 502, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(t);
+    }
+    upstream = r.res;
   }
   if (!body.stream) {
     cors(res);
@@ -665,13 +717,14 @@ async function handleOpenAI(req, res, opts) {
     }
     upstream = r.res;
   } else {
-    const pool = await poolCred();
-    const text = JSON.stringify(upstreamBody);
-    const headers = Object.assign({
-      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
-      accept: body.stream ? 'text/event-stream' : 'application/json',
-    }, signHeaders(upath, text));
-    upstream = await fetch('https://agent.minimax.io' + upath, { method: 'POST', headers, body: text });
+    const r = await poolUpstream(upath, upstreamBody);
+    if (!r.res) {
+      const t = r.text || JSON.stringify({ error: { message: 'semua akun pool gagal' } });
+      cors(res);
+      res.writeHead(r.status || 502, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(t);
+    }
+    upstream = r.res;
   }
   if (!body.stream) {
     const raw2 = await upstream.text();
@@ -810,32 +863,55 @@ async function handle(req, res) {
 
   // ---- AGENT CLOUD (Mavis) ----
   if (p === '/api/agent/agent' && req.method === 'GET') {
-    const pool = await poolCred();
-    const r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
-    const agents = (r.json && r.json.agents) || [];
+    let pool = await poolCred();
+    let r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
+    let agents = (r.json && r.json.agents) || [];
+    // Sebagian akun pool belum punya agent (atau tokennya mati) -> pakai akun utama.
+    if (!agents.length) {
+      const pc = await pinnedCred();
+      if (pc) {
+        const r2 = await cloudGet(pc.token, '/minimax-cloud/api/v1/agent');
+        const a2 = (r2.json && r2.json.agents) || [];
+        if (a2.length) { pool = pc; agents = a2; }
+      }
+    }
     return json(res, 200, { account: mask(pool.email), agents: agents.map((a) => ({ name: a.name, display_name: a.display_name, description: a.description, avatar: a.avatar })) });
   }
 
   if (p === '/api/agent/session' && req.method === 'POST') {
     const raw = await bodyOf(req);
     let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
-    const pool = await poolCred();
     const agentName = body.agent_name || body.agent;
-    let name = agentName;
-    if (!name) {
-      const r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
-      name = ((r.json && r.json.agents || [])[0] || {}).name;
+    // Tidak semua akun pool punya daftar agent / tokennya masih hidup.
+    // Coba beberapa akun sampai ada yang bisa membuat sesi cloud.
+    const tries = Number(process.env.POOL_RELAY_AGENT_TRY || 4);
+    let lastErr = '';
+    for (let i = 0; i < tries; i++) {
+      const pool = await poolCred();
+      let name = agentName;
+      if (!name) {
+        const r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
+        const agents = (r.json && r.json.agents) || [];
+        if (!agents.length) {
+          lastErr = 'akun ' + mask(pool.email) + ' tidak punya agent (HTTP ' + r.status + ')';
+          log('WARN buat sesi: ' + lastErr + ' -> ganti akun');
+          continue;
+        }
+        name = agents[0].name;
+      }
+      const r = await cloudPostJson(pool.token, '/minimax-cloud/api/v1/agent/' + encodeURIComponent(name) + '/session' + AGENT_QUERY, { title: body.title || ('relay-' + Date.now()) });
+      const sid = (r.json && r.json.session_id) || '';
+      if (sid) {
+        const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
+        st.sessions = st.sessions || {};
+        st.sessions[sid] = pool.email;
+        fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
+        return json(res, 200, { session_id: sid, agent_name: name, account: mask(pool.email) });
+      }
+      lastErr = 'HTTP ' + r.status + ' ' + String(r.text || '').slice(0, 120);
+      log('WARN buat sesi gagal di akun ' + mask(pool.email) + ': ' + lastErr + ' -> ganti akun');
     }
-    if (!name) return json(res, 502, { error: { message: 'agent tidak ditemukan' } });
-    const r = await cloudPostJson(pool.token, '/minimax-cloud/api/v1/agent/' + encodeURIComponent(name) + '/session' + AGENT_QUERY, { title: body.title || ('relay-' + Date.now()) });
-    const sid = (r.json && r.json.session_id) || '';
-    if (sid) {
-      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
-      st.sessions = st.sessions || {};
-      st.sessions[sid] = pool.email;
-      fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
-    }
-    return json(res, 200, { session_id: sid, agent_name: name, account: mask(pool.email) });
+    return json(res, 502, { error: { message: 'gagal buat sesi cloud: ' + (lastErr || 'tidak ada akun pool dengan agent') } });
   }
 
   if (p === '/api/agent/turn' && req.method === 'POST') {

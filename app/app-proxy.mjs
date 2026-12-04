@@ -44,7 +44,8 @@ let cache = null;
 
 export function isReservedPath(p) {
   return p === '/health' || p === '/app-status' || p === '/chat' || p.startsWith('/chat/') ||
-    p === '/v1/models' || p === '/v1/messages' || p === '/v1/chat/completions' || p.startsWith('/api/agent/');
+    p === '/v1/models' || p === '/models' || p === '/v1/messages' || p === '/v1/chat/completions' ||
+    p.startsWith('/m4/') || p.startsWith('/api/agent/');
 }
 async function readBody(req) { const c = []; for await (const x of req) c.push(x); return Buffer.concat(c); }
 function fakeJwt(name, id) {
