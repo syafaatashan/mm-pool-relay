@@ -219,6 +219,26 @@ selalu dijawab `402 insufficient balance` - bukan `401` yang menyesatkan.
 default 4), karena sebagian akun pool belum punya daftar agent atau tokennya
 mati - sebelumnya percobaan pertama gagal langsung jadi `502`.
 
+## Keamanan relay (audit 2026-12-04)
+
+Relay ini terekspos publik di `https://relay.ashan.my.id`, jadi auth boundary-nya diperketat:
+
+| Kontrol | Detail |
+|---|---|
+| Auth gate global | Hanya `/health` (respons minimal), `/chat`, `/favicon.ico` yang publik. Semua path lain wajib API key. |
+| Cookie sesi | `mm_pool_sid` = HMAC-SHA256(API_KEY, exp), httpOnly + SameSite=Lax, TTL 7 hari. Diperoleh lewat `/?key=<key>` yang me-redirect ke `/` (key hilang dari URL). |
+| `/health` publik | Tidak lagi membocorkan `poolAccounts` / `poolTotalCredit`; detail hanya bila terotorisasi. |
+| Rate limit | 120 request/menit per IP (HTTP 429 + `Retry-After`). |
+| Anti-CSRF | Request dengan header `Origin` lintas-host -> HTTP 403. |
+| Halaman login | Browser tanpa key diarahkan ke `web/login.html`; klien API tetap dapat JSON 401. |
+
+Temuan yang sudah ditutup (lihat `logs/FINDINGS-m4-mplan.md`):
+sebelum patch, `/minimax-cloud/api/v1/agent`, `/minimax-cloud/api/v1/credit/details`,
+`/minimax-cloud/api/v1/sidebar/session/tree`, `/v1/api/user/info`, `/matrix/api/v1/user/profile`,
+dan `/v1/api/user/renewal` (mint JWT 7 hari untuk akun identity) semuanya balas **200 tanpa API key** -
+relay jadi open proxy yang memakai kredit 1900 akun pool. Verifikasi: `logs/test-auth-gate.mjs` (25/25),
+`logs/verify-live-hardening.mjs` (20/20 live).
+
 ## Variabel lingkungan
 
 | Variabel | Default | Arti |
@@ -251,6 +271,15 @@ mati - sebelumnya percobaan pertama gagal langsung jadi `502`.
 | `logs/activate-m4-account.mjs` | Verifikasi + pin akun M-Plan (lokal dan/atau Northflank) |
 | `logs/test-m4-domain.mjs` | 8 pemeriksaan M4 + regresi lewat domain publik `relay.ashan.my.id` |
 | `logs/probe-m4-plan.mjs` / `logs/probe-m4-membership.mjs` | Probe endpoint paket/kuota di upstream |
+| `logs/test-auth-gate.mjs` | 25 cek auth gate relay sendiri (lokal) |
+| `logs/verify-live-hardening.mjs` | 20 cek auth gate via domain publik (live) |
+| `logs/audit-relay-surface.mjs` | Audit permukaan relay (dengan & tanpa key) |
+| `logs/audit-critical-anon.mjs` | Dampak akses anonim (mint token, turn agent, bocor kredit) |
+| `logs/audit-jwt-upstream.mjs` | Cek apakah JWT hasil mint sah langsung ke upstream |
+| `logs/audit-entitlement-surface.mjs` | Permukaan entitlement (voucher/balance/combo) |
+| `logs/test-ab-ent-07*.mjs` | Uji AB-ENT-07: M4 via jalur lain (model string vs objek, header override, config agent) |
+| `logs/FINDINGS-m4-mplan.md` | Laporan temuan audit M-Plan/M4 |
+| `logs/DISCLOSURE-minimax-m4.md` | Draft responsible disclosure untuk MiniMax Security Center |
 
 ## Task terjadwal
 
