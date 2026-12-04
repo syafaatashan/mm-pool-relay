@@ -20,7 +20,9 @@ const DEFAULTS = {
   credit: {
     armCreditFirst: true,
     armFallback: true,
-    enforceIntervalMs: 900000
+    enforceIntervalMs: 900000,
+    skipWhenNoEntitlement: true,
+    entitlementTtlMs: 60000
   },
   guards: {
     maxAttempts: 6,

@@ -742,6 +742,34 @@ async function enforceM4Rules() {
   } catch (e) {}
   return out;
 }
+// Gate entitlemen M4: kalau akun seed tidak punya kredit Token Plan (type-1)
+// dan tidak ada akun M-Plan terverifikasi, lewati percobaan M4 (hemat 2-4 detik)
+// dan langsung pakai fallback. Cache 60 detik -> begitu kredit masuk, M4 asli
+// otomatis dipakai lagi tanpa restart.
+let m4EntGate = { at: 0, hasEntitlement: true, credits: 0, accountsWithMPlan: 0 };
+async function m4HasEntitlement() {
+  const rl = rules.get();
+  if (!rl.credit || rl.credit.skipWhenNoEntitlement !== true) return true;
+  const ttl = Number(rl.credit.entitlementTtlMs || 60000);
+  if (Date.now() - m4EntGate.at < ttl) return m4EntGate.hasEntitlement;
+  try {
+    const seed = await m4Seed();
+    const st = activator.status();
+    const accountsWithMPlan = Number((st && st.accountsWithMPlan) || 0);
+    let credits = 0;
+    if (seed && seed.accessToken) {
+      const gid = seed.gid || '';
+      const h = Object.assign({ Authorization: 'Bearer ' + seed.accessToken, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.77' }, signHeaders('/backend/account/token_plan_credit', ''));
+      if (gid) h['X-Group-Id'] = gid;
+      const r = await fetch('https://platform.minimax.io/backend/account/token_plan_credit', { headers: h });
+      const j = await r.json().catch(() => null);
+      credits = Number((j && j.total_credits) || 0);
+    }
+    const has = credits > 0 || accountsWithMPlan > 0;
+    m4EntGate = { at: Date.now(), hasEntitlement: has, credits: credits, accountsWithMPlan: accountsWithMPlan };
+    return has;
+  } catch (e) { return true; }
+}
 let lastRuleEnforce = 0;
 setInterval(() => {
   try {
@@ -923,7 +951,10 @@ async function handleAnthropic(req, res, opts) {
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
   if (useM4) {
-    const r = await m4Upstream(upath, upstreamBody, await m4Candidates());
+    const entitled = await m4HasEntitlement();
+    const r = entitled
+      ? await m4Upstream(upath, upstreamBody, await m4Candidates())
+      : { status: 402, res: null, text: JSON.stringify({ type: 'error', error: { type: 'insufficient_balance_error', message: 'M4 butuh M-Plan atau kredit Token Plan (type-1) pada akun seed' } }), account: null };
     if (!r.res) {
       // Fallback sesuai aturan: hanya untuk path generic, hanya bila diizinkan.
       if (rlDec.allowFallback && rlDec.fallbackModel) {
@@ -998,7 +1029,10 @@ async function handleOpenAI(req, res, opts) {
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
   if (useM4) {
-    const r = await m4Upstream(upath, upstreamBody, await m4Candidates());
+    const entitled = await m4HasEntitlement();
+    const r = entitled
+      ? await m4Upstream(upath, upstreamBody, await m4Candidates())
+      : { status: 402, res: null, text: JSON.stringify({ type: 'error', error: { type: 'insufficient_balance_error', message: 'M4 butuh M-Plan atau kredit Token Plan (type-1) pada akun seed' } }), account: null };
     if (!r.res) {
       // Fallback sesuai aturan: hanya untuk path generic, hanya bila diizinkan.
       if (rlDec.allowFallback && rlDec.fallbackModel) {
