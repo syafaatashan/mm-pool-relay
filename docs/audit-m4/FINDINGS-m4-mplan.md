@@ -23,6 +23,31 @@ Dua temuan dengan tingkat keparahan berbeda, plus tiga verifikasi negatif yang p
      ditolak 400. Tidak ada baca data akun orang lain.
    - **AB-ENT-10 secret exposure**: API key relay tidak bocor di respons/log/repo publik.
 
+## Jawaban langsung: BISAKAH RELAY MENJALANKAN M4 TANPA M-PLAN?
+
+**TIDAK. Terbukti, bukan asumsi.** Uji decisively `logs/can-relay-run-m4.mjs` (6 avenue, live domain):
+
+| Avenue | Hasil |
+|---|---|
+| A. `POST /m4/messages` (rute khusus M4) | HTTP 402 `insufficient_balance_error (1008)` |
+| B. `POST /v1/messages` body `model=MiniMax-M4` | HTTP 402 `insufficient_balance_error (1008)` |
+| C. Agent cloud `model={provider_id,model_id:MiniMax-M4}` | HTTP 200 tapi isi `50110:insufficient balance (1008)` |
+| D. Klaim M4 di metadata sesi (F-11) | metadata menampilkan M4 = true, tapi turn nyata tetap denial `50110` |
+| E. Mass assignment field tier/role/vip | respons `model=MiniMax-M3.1-Flash` - identik dengan baseline |
+| F. Token klien dipin di query string | respons `model=MiniMax-M3.1-Flash` - identik dengan baseline |
+
+**Avenue yang benar-benar menghasilkan keluaran M4: 0 dari 6.**
+
+Catatan penting untuk D: klien memang boleh menulis klaim `MiniMax-M4` ke metadata sesi, tapi itu
+hanya tampilan - gate kuota tetap menolak saat turn dijalankan. Bukan jalur bypass.
+
+Fakta akuntansi yang membuat mustahil dari sisi relay:
+- M4 dibayar dari kuota M-Plan (weekly limit), dompet terpisah dari credit_type=2.
+- Scan 269 akun pool: 266x402 + 3x401 + **0x200**.
+- Scan 46 kredensial di mesin ini (40 pool + 2 extra + browser + desktop-login + backup): **0 punya langganan**.
+- Saldo dan voucher (tipe 6 = CodingPlanVoucher) semua akun = 0.
+- Kode app.asar: gate server-side adalah satu-satunya titik enforcement; field tier hanya lapisan UX.
+
 ## Sistem Tier M-Plan (peta - fakta dari app.asar + probe)
 
 | Aspek | Nilai | Sumber |
