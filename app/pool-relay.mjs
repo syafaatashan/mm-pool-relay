@@ -64,6 +64,8 @@ const cloudPool = await import(pathToFileURL(path.join(DIST, 'lib', 'cloud-pool.
 const appProxy = await import(pathToFileURL(path.join(HERE, 'app-proxy.mjs')).href);
 // Lapis gerbang kredit MiniMax (mirror server-side) - semua state REAL dari ledger.
 const gateMod = await import(pathToFileURL(path.join(HERE, 'm4-gate.mjs')).href);
+// Ledger konversi type-2 (check-in) -> type-1 (Purchased-equivalent) milik relay.
+const convertMod = await import(pathToFileURL(path.join(HERE, 'm4-convert-ledger.mjs')).href);
 let gateInst = null;
 function creditGate() {
   if (!gateInst) {
@@ -757,6 +759,9 @@ const creditService = createCreditService({
 // FITUR OWNER: konversi type-2 -> type-1-equivalent di pembukuan kita sendiri +
 // rationing per akun + akuntansi biaya M4 per request (harga API resmi MiniMax).
 const creditEngine = createCreditEngine({ dir: DIR, log, mask, rules });
+// Jalur konversi type-2 -> type-1: type-2 yang belum dipakai jadi type-1 relay,
+// dengan cap per akun, rasio dari rules, dan masa berlaku mengikuti batch asal.
+const convertLedger = convertMod.createConvertLedger({ dir: DIR, log: (m) => log('convert: ' + m), rules });
 // Metering & penagihan usage LLM di luar server MiniMax: biaya dihitung dari
 // 'usage' respons memakai harga API resmi, dicatat lokal per tenant, kuota ditegakkan.
 const usageMeter = createUsageMeter({ dir: DIR, log, rules });
@@ -1121,6 +1126,8 @@ async function handleAnthropic(req, res, opts) {
           ensurePledge(m4Account);
           const ch = creditEngine.charge(m4Account, jj.usage);
           if (ch) { res.setHeader('x-relay-m4-cost', String(ch.cost)); res.setHeader('x-relay-budget-remaining', String(ch.remaining)); log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); }
+          // Saldo type-1 hasil konversi terpakai saat high-cost dilayani.
+          try { const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') res.setHeader('x-relay-type1-remaining', String(cv.remaining)); } catch (e) {}
         }
       }
     } catch (e) {}
@@ -1128,7 +1135,7 @@ async function handleAnthropic(req, res, opts) {
     return res.end(txt);
   }
   await sseStart(res);
-  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { ensurePledge(m4Account); const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } } catch (e) {} });
+  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { ensurePledge(m4Account); const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); try { const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') log('type-1 konversi terpakai, sisa ' + cv.remaining); } catch (e2) {} } } catch (e) {} });
   const reader = src.getReader(); const dec = new TextDecoder();
   for (;;) {
     const { value, done } = await reader.read();
@@ -1510,7 +1517,17 @@ async function handle(req, res) {
       pledged++;
     }
     log('scan kredit: ' + rows.length + ' akun, di-pledge ' + pledged + ' akun');
-    return json(res, 200, { ok: true, scanned: rows.length, pledged: pledged, rows: rows, summary: creditService.summary(), engine: creditEngine.summary() });
+    // KONVERSI type-2 -> type-1 (ledger relay). type-2 yang belum dipakai menjadi
+    // type-1; masa berlaku mengikuti expire_at_ms batch asal.
+    let convTotal = 0, convAcc = 0;
+    for (const [email, a] of Object.entries(ledAfter.accounts || {})) {
+      let expire = 0;
+      for (const rr of (Array.isArray(a.type2Rows) ? a.type2Rows : [])) { const e = Number(rr.expire_at_ms || 0); if (e > expire) expire = e; }
+      const c = convertLedger.convertOne(email, Number(a.type1 || 0), Number(a.type2 || 0), expire);
+      if (c && c.converted > 0) { convTotal += c.converted; convAcc++; }
+    }
+    if (convAcc) log('konversi type-2 -> type-1: ' + convAcc + ' akun, +' + convTotal.toFixed(2) + ' type-1');
+    return json(res, 200, { ok: true, scanned: rows.length, pledged: pledged, convertedAccounts: convAcc, convertedTotal: convTotal, rows: rows, summary: creditService.summary(), engine: creditEngine.summary(), convert: convertLedger.summary() });
   }
   if (p === '/relay/credits/convert' && req.method === 'POST') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/convert'));
@@ -1585,6 +1602,30 @@ async function handle(req, res) {
     }
     log('konversi owner: ' + n + ' akun di-pledge (type-2 -> type-1-equiv)');
     return json(res, 200, { ok: true, pledged: n, engine: creditEngine.summary() });
+  }
+
+  // ---- JALUR KONVERSI type-2 -> type-1 (kendali owner) ----
+  if (p === '/relay/convert' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
+    return json(res, 200, { ok: true, convert: convertLedger.summary(), gate: creditGate().decision() });
+  }
+  if (p === '/relay/convert' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
+    const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
+    const led = creditService.ledger();
+    const accounts = Object.entries(led.accounts || {});
+    const limit = Number((b && b.limit) || 0);
+    const picked = limit > 0 ? accounts.slice(0, limit) : accounts;
+    let total = 0, n = 0; const rows = [];
+    for (const [email, a] of picked) {
+      let expire = 0;
+      for (const rr of (Array.isArray(a.type2Rows) ? a.type2Rows : [])) { const e = Number(rr.expire_at_ms || 0); if (e > expire) expire = e; }
+      const c = convertLedger.convertOne(email, Number(a.type1 || 0), Number(a.type2 || 0), expire);
+      if (c && c.converted > 0) { total += c.converted; n++; }
+      rows.push({ email: mask(email), converted: c.converted, total: c.total, remaining: c.remaining, expiresAt: c.expiresAt, skipped: c.skipped || null });
+    }
+    log('konversi manual: ' + n + ' akun, +' + total.toFixed(2) + ' type-1');
+    return json(res, 200, { ok: true, convertedAccounts: n, convertedTotal: total, rows: rows, convert: convertLedger.summary(), gate: creditGate().decision() });
   }
 
   // ---- LAPIS GERBANG: ringkasan gate untuk operator ----
