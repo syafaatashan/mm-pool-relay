@@ -14,7 +14,7 @@
     "abuseUntested": 2,
     "levelsUntested": 2,
     "pendingOwnerConfirmation": 0,
-    "proofReverified": 5,
+    "proofReverified": 8,
     "proofFailed": 0,
     "proofSkipped": 0,
     "proofPending": 0,
@@ -18319,6 +18319,75 @@
         "at": "2026-12-04",
         "requests": 3,
         "result": "tanpaHSTS=1 terkonfirmasi",
+        "note": ""
+      }
+    },
+    {
+      "id": "SEC-06",
+      "title": "Auth gate relay FAIL-OPEN saat API key kosong (open proxy) - ditemukan subagent M4Forge",
+      "level": "L0",
+      "impact": "quota",
+      "radius": "all",
+      "tags": [
+        "bypass-auth",
+        "public-bypass",
+        "no-rate-limit"
+      ],
+      "severity": "Critical",
+      "score": 7.25,
+      "intended": "tidak disengaja",
+      "manualSeverity": "Critical",
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "replay: jalankan relay tanpa api-key.txt lalu probe 9 path",
+        "at": "2026-12-04",
+        "requests": 10,
+        "result": "Semua 401 - fail-closed terbukti",
+        "note": ""
+      }
+    },
+    {
+      "id": "SEC-07",
+      "title": "Cookie sesi tanpa flag Secure, CORS wildcard, dan OPTIONS melewati auth gate (M4Forge)",
+      "level": "L1",
+      "impact": "none",
+      "radius": "multi",
+      "tags": [
+        "data-leak"
+      ],
+      "severity": "High",
+      "score": 4,
+      "intended": "tidak disengaja",
+      "manualSeverity": "Medium",
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "probe header live terhadap domain publik",
+        "at": "2026-12-04",
+        "requests": 9,
+        "result": "10/10 LULUS",
+        "note": ""
+      }
+    },
+    {
+      "id": "SEC-08",
+      "title": "281 token OAuth pool nyata tersimpan di folder kerja mock-state (M4Forge)",
+      "level": "L2",
+      "impact": "account",
+      "radius": "multi",
+      "tags": [
+        "secret-leak",
+        "account-takeover"
+      ],
+      "severity": "Critical",
+      "score": 6.25,
+      "intended": "tidak disengaja",
+      "manualSeverity": "High",
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "verifikasi file hilang dari disk + git ls-files check",
+        "at": "2026-12-04",
+        "requests": 2,
+        "result": "Folder .mock-state kosong; repo publik bersih",
         "note": ""
       }
     }

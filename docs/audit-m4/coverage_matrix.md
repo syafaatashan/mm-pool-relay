@@ -1396,6 +1396,9 @@ Target: https://relay.ashan.my.id | probe: tanpa cookie (L0)
 | SEC-03 | Rate limit diterapkan juga ke aset statis sehingga browser app kena HTTP 429 | L2 | perf | multi | 3.5 | Medium | tidak disengaja | TERBUKTI ULANG |
 | SEC-04 | Domain mati total (HTTP 502) saat relay laptop mati - connector tunnel Cloudflare tetap aktif | L1 | perf | all | 4.5 | High | tidak disengaja | TERBUKTI ULANG |
 | SEC-05 | HSTS tidak aktif di relay.ashan.my.id | L3 | none | single | 2 | Low | tidak disengaja | TERBUKTI ULANG |
+| SEC-06 | Auth gate relay FAIL-OPEN saat API key kosong (open proxy) - ditemukan subagent M4Forge | L0 | quota | all | 7.25 | Critical | tidak disengaja | TERBUKTI ULANG |
+| SEC-07 | Cookie sesi tanpa flag Secure, CORS wildcard, dan OPTIONS melewati auth gate (M4Forge) | L1 | none | multi | 4 | High | tidak disengaja | TERBUKTI ULANG |
+| SEC-08 | 281 token OAuth pool nyata tersimpan di folder kerja mock-state (M4Forge) | L2 | account | multi | 6.25 | Critical | tidak disengaja | TERBUKTI ULANG |
 
 ## Gate pembuktian klaim
 
@@ -1406,6 +1409,9 @@ Target: https://relay.ashan.my.id | probe: tanpa cookie (L0)
 | SEC-03 | TERBUKTI ULANG | probe ulang setelah patch | 2026-12-04 | 654 | Tidak ada 429 pada aset statis; limiter API tetap aktif |
 | SEC-04 | TERBUKTI ULANG | reproduksi (matikan relay laptop, domain 502) lalu perbaikan stopTunnel dan verifikasi domain 200 | 2026-12-04 | 6 | Domain stabil; watchdog self-heal 1 detik |
 | SEC-05 | TERBUKTI ULANG | tls-check.js live | 2026-12-04 | 3 | tanpaHSTS=1 terkonfirmasi |
+| SEC-06 | TERBUKTI ULANG | replay: jalankan relay tanpa api-key.txt lalu probe 9 path | 2026-12-04 | 10 | Semua 401 - fail-closed terbukti |
+| SEC-07 | TERBUKTI ULANG | probe header live terhadap domain publik | 2026-12-04 | 9 | 10/10 LULUS |
+| SEC-08 | TERBUKTI ULANG | verifikasi file hilang dari disk + git ls-files check | 2026-12-04 | 2 | Folder .mock-state kosong; repo publik bersih |
 
 ## Gap yang belum ditutup (4)
 

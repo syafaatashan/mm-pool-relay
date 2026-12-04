@@ -46,6 +46,9 @@ Tidak ada klaim 100 persen tercakup - lihat bagian Cakupan dan Gap.
 | SEC-03 | Rate limit diterapkan juga ke aset statis sehingga browser app kena HTTP 429 | Medium | L2 | Pengguna sah kehilangan akses ke aplikasi lewat browser - layanan terlihat gagal total dari sudut pandang dia, meski server sehat. | Rp 0 langsung; risiko reputasi kecil. Estimasi konservatif Rp 0. Agresif: biaya dukungan pengguna. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
 | SEC-04 | Domain mati total (HTTP 502) saat relay laptop mati - connector tunnel Cloudflare tetap aktif | High | L1 | Layanan yang dijanjikan 24/7 mati total bagi semua pengguna meski server utama sehat - ketersediaan dan kredibilitas layanan menurun drastis. | Rp 0 rupiah langsung (justru pemakaian turun saat downtime). Kerugian tidak langsung: downtime 1 jam sama dengan downtime 1 jam untuk semua pengguna; konsistensi 30 hari berarti 7,2 jam downtime. Estimasi konservatif Rp 0; agresif: nilai kredibilitas plus biaya insiden, belum bisa diestimasi tanpa data internal. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
 | SEC-05 | HSTS tidak aktif di relay.ashan.my.id | Low | L3 | Risiko SSL-stripping pada kunjungan pertama - key API bisa bocor bila ada penyerang MITM aktif di jaringan yang sama. | Rp 0 langsung; risiko rendah karena TLSv1.3 dan sertifikat valid. Estimasi konservatif Rp 0; agresif: satu insiden key bocor berarti seluruh pool bisa dipakai penyanggan. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
+| SEC-06 | Auth gate relay FAIL-OPEN saat API key kosong (open proxy) - ditemukan subagent M4Forge | Critical | L0 | Hacker bisa memakai komputasi LLM milik server tanpa login begitu file kunci hilang - seluruh kredit 1.900 akun pool bisa diuras tanpa dibayar. Skenario gagal-konfigurasi, bukan eksploitasi jarak jauh yang bisa dipicu langsung. | Rp 0 rupiah pada kondisi sekarang (kunci terpasang, kondisi tidak tercapai). Jika terjadi, estimasi sama dengan SEC-01. Label kepastian: belum bisa diestimasi (butuh tarif LLM internal). | Terverifikasi | TERBUKTI ULANG |
+| SEC-07 | Cookie sesi tanpa flag Secure, CORS wildcard, dan OPTIONS melewati auth gate (M4Forge) | High | L1 | Risiko session hijacking dan pembacaan respons lintas domain - kecil karena tidak ada kredensial yang bocor lewat CORS, tapi tetap lapisan pertahanan yang hilang. | Rp 0 langsung. Estimasi konservatif Rp 0; agresif: bila cookie bocor DAN ada endpoint lintas origin, penyanggan bisa menyalahgunakan sesi. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
+| SEC-08 | 281 token OAuth pool nyata tersimpan di folder kerja mock-state (M4Forge) | Critical | L2 | Penyerang yang memperoleh akses ke disk (malware, backup tidak terenkripsi, folder di-share) mendapat 281 akun pool sekaligus - akses root untuk setiap akun yang pernah tersentuh. | Rp 0 rupiah secara langsung (akun-akun milik sendiri). Kerugian sebenarnya adalah risiko radius: 281 akun bisa dipakai penyanggan untuk penyalahgunaan atau melanggar aturan layanan. Tidak bisa diestimasi tanpa data internal biaya penyalahgunaan akun. | Terverifikasi | TERBUKTI ULANG |
 
 ---
 
@@ -534,6 +537,117 @@ relay.ashan.my.id | TLSv1.3 | expiry 89 d | self no | HSTS no. ringkasan: host=1
 
 ---
 
+### SEC-06 - Critical - Auth gate relay FAIL-OPEN saat API key kosong (open proxy) - ditemukan subagent M4Forge
+
+**Kapabilitas penyerang**
+
+- **Level akses minimum**: L0.
+- **Bisa dilakukan**: Bila file api-key.txt hilang, rusak, atau env tidak ter-set, fungsi authorized() pernah mengembalikan true untuk semua permintaan - relay jadi open proxy penuh: 9 endpoint sensitif terbuka, termasuk mint JWT identity dan turn agent yang memakai kredit pool.
+- **Batas yang terverifikasi**: Hanya aktif pada kondisi konfigurasi rusak (file hilang atau env kosong). Tidak ada temuan bahwa kondisi itu terjadi di produksi - kunci terpasang dan container punya salinan terenkripsi di runtimeFiles. Ini kondisi laten, bukan celah yang aktif saat ini.
+- **Rantai lanjutan**: Rantai: file api-key.txt hilang -> authorized() return true -> AB-01 (kuota gratis) + AB-13 (mint token identity). Semua ditutup dengan fail-closed.
+- **Konfirmasi owner**: tidak disengaja
+- **Bukti ulang (gate pembuktian)**: TERBUKTI ULANG - replay: jalankan relay tanpa api-key.txt lalu probe 9 path - 2026-12-04 - 10 request - Semua 401 - fail-closed terbukti
+
+**Bukti request**
+
+~~~
+Menjalankan pool-relay.mjs dengan MM_ROTATE_DIR ke folder kosong tanpa api-key.txt dan tanpa env POOL_RELAY_API_KEY.
+~~~
+
+**Bukti response**
+
+~~~
+Sebelum patch: authorized() mengembalikan true sehingga semua path terbuka. Sesudah patch: 9 path sensitif (agent, credit/details, user/info, user/renewal, v1/models, m4/models, v1/messages, app-status, /) -> semua HTTP 401; hanya /health -> 200.
+~~~
+
+**Implikasi dampak**: Hacker bisa memakai komputasi LLM milik server tanpa login begitu file kunci hilang - seluruh kredit 1.900 akun pool bisa diuras tanpa dibayar. Skenario gagal-konfigurasi, bukan eksploitasi jarak jauh yang bisa dipicu langsung.
+
+**Kerugian potensial**: Rp 0 rupiah pada kondisi sekarang (kunci terpasang, kondisi tidak tercapai). Jika terjadi, estimasi sama dengan SEC-01. Label kepastian: belum bisa diestimasi (butuh tarif LLM internal).
+
+**Perbaikan**:
+
+- authorized() kini FAIL-CLOSED: if (!API_KEY) return false - tanpa kunci semua path selain /health menolak dengan 401.
+- Pesan startup diperjelas menjadi FAIL-CLOSED, bukan lagi mengimulationi semua endpoint terbuka.
+- Guard permanen: api-key.txt ikut runtimeFiles terenkripsi (base64 gzip) di service-body.json Northflank, jadi hilang hanya bila state dir rusak.
+
+**Verifikasi ulang**: logs/test-f01-failclosed.mjs - relay dijalankan dengan state KOSONG (tanpa api-key.txt, tanpa env): 9 path sensitif -> semua 401, hanya /health 200. TERBUKTI FAIL-CLOSED.
+
+---
+
+### SEC-07 - High - Cookie sesi tanpa flag Secure, CORS wildcard, dan OPTIONS melewati auth gate (M4Forge)
+
+**Kapabilitas penyerang**
+
+- **Level akses minimum**: L1.
+- **Bisa dilakukan**: Sebelum patch: cookie sesi dikirim tanpa flag Secure (bisa dicuri saat downgrade ke HTTP), semua respons membawa Access-Control-Allow-Origin: * sehingga situs mana pun bisa membaca respons via browser, dan OPTIONS menjawab 204 untuk semua path sehingga jadi oracle enumerasi 218 path.
+- **Batas yang terverifikasi**: Dampak nyata kecil: tanpa ACAO wildcard DAN tanpa Access-Control-Allow-Credentials, situs asing tetap tidak bisa membaca respons ber-kredensial. OPTIONS 204 hanya membocorkan keberadaan path, bukan data. Cookie tanpa Secure butuh posisi MITM aktif.
+- **Rantai lanjutan**: Rantai: F-02 + F-04 + F-07 - semua kelas konfigurasi, tidak ada rantai ke entitlement.
+- **Konfirmasi owner**: tidak disengaja
+- **Bukti ulang (gate pembuktian)**: TERBUKTI ULANG - probe header live terhadap domain publik - 2026-12-04 - 9 request - 10/10 LULUS
+
+**Bukti request**
+
+~~~
+GET /?key=<key> lalu GET /v1/models dengan Origin https://evil.example dan tanpa Origin; OPTIONS /v1/models dan OPTIONS /health.
+~~~
+
+**Bukti response**
+
+~~~
+Sebelum patch: Set-Cookie tanpa Secure, ACAO * pada semua respons, OPTIONS 204 untuk semua path. Sesudah patch: Set-Cookie mm_pool_sid=REDACTED; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=604800, ACAO tidak ada, OPTIONS /v1/models -> 401, OPTIONS /health -> 204.
+~~~
+
+**Implikasi dampak**: Risiko session hijacking dan pembacaan respons lintas domain - kecil karena tidak ada kredensial yang bocor lewat CORS, tapi tetap lapisan pertahanan yang hilang.
+
+**Kerugian potensial**: Rp 0 langsung. Estimasi konservatif Rp 0; agresif: bila cookie bocor DAN ada endpoint lintas origin, penyanggan bisa menyalahgunakan sesi. Label kepastian: estimasi asumsi.
+
+**Perbaikan**:
+
+- Cookie sesi sekarang memakai flag Secure (ditambah HttpOnly + SameSite=Lax). Untuk dev lokal lewat HTTP: env POOL_RELAY_COOKIE_SECURE=0.
+- CORS: wildcard Access-Control-Allow-Origin dihapus total; ACAO hanya di-echo bila Origin sama dengan Host. Ditambah Referrer-Policy: no-referrer dan X-Content-Type-Options: nosniff.
+- OPTIONS: hanya path publik yang boleh 204; path lain ikut auth gate sehingga tidak jadi oracle enumerasi.
+
+**Verifikasi ulang**: logs/test-f01-f04-live.mjs live -> 10/10 LULUS: cookie punya Secure+HttpOnly+SameSite, tidak ada ACAO wildcard, Origin asing tidak pernah di-echo, Referrer-Policy no-referrer, nosniff ada, OPTIONS /v1/models -> 401, OPTIONS /health -> 204.
+
+---
+
+### SEC-08 - Critical - 281 token OAuth pool nyata tersimpan di folder kerja mock-state (M4Forge)
+
+**Kapabilitas penyerang**
+
+- **Level akses minimum**: L2.
+- **Bisa dilakukan**: Folder mock-state (dibuat PoC untuk menguji perilaku rotasi) berisi salinan 281 access token OAuth pool nyata plus salinan API key relay. Siapa pun yang membaca disk lokal (backup, sinkronisasi cloud, zip folder) memperoleh akses ke seluruh akun pool.
+- **Batas yang terverifikasi**: Repo GitHub publik TERVERIFIKASI BERSIH (28 blob, tidak ada logs/ dan tidak ada .mock-state/). Dampak hanya pada mesin lokal - tidak bocor ke internet. Token yang bocor milik akun milik sendiri sendiri.
+- **Rantai lanjutan**: Rantai: F-08 (secret on disk) -> AB-01 (kuota gratis) + AB-13 (pengambilalihan akun pool). Ditemukan dan dihapus di sesi yang sama.
+- **Konfirmasi owner**: tidak disengaja
+- **Bukti ulang (gate pembuktian)**: TERBUKTI ULANG - verifikasi file hilang dari disk + git ls-files check - 2026-12-04 - 2 request - Folder .mock-state kosong; repo publik bersih
+
+**Bukti request**
+
+~~~
+Baca file logs/.mock-state/pool-tokens.json di disk lokal.
+~~~
+
+**Bukti response**
+
+~~~
+281 kemunculan prefiks mmoat_ (token OAuth nyata) dan api-key.txt identik dengan API key relay asli. Repo publik terverifikasi bersih.
+~~~
+
+**Implikasi dampak**: Penyerang yang memperoleh akses ke disk (malware, backup tidak terenkripsi, folder di-share) mendapat 281 akun pool sekaligus - akses root untuk setiap akun yang pernah tersentuh.
+
+**Kerugian potensial**: Rp 0 rupiah secara langsung (akun-akun milik sendiri). Kerugian sebenarnya adalah risiko radius: 281 akun bisa dipakai penyanggan untuk penyalahgunaan atau melanggar aturan layanan. Tidak bisa diestimasi tanpa data internal biaya penyalahgunaan akun.
+
+**Perbaikan**:
+
+- File pool-tokens.json, api-key.txt, credit-ranking.json, dan m4-accounts.json di logs/.mock-state dipindahkan ke trash (mavis-trash) - folder sekarang kosong.
+- Guard baru logs/mock-state-guard.mjs: sanitizeTokens() dan assertSynthetic() - PoC berikutnya yang menulis ke .mock-state wajib lewat guard, token nyata ditolak dan disensor jadi mock-.
+- Repo publik sudah punya .gitignore logs/ sehingga tidak pernah ada kebocoran ke GitHub.
+
+**Verifikasi ulang**: pool-tokens.json dipindah ke trash; api-key.txt dicek identik dengan key asli lalu dipindah juga; folder .mock-state sekarang kosong; git ls-files tidak memuat logs/ maupun .mock-state/.
+
+---
+
 ## 7. Temuan Negatif (Kontrol yang Sudah Benar)
 
 - AB-ENT-07 quota gap - TIDAK ADA jalur M4 tanpa M-Plan. Jalur LLM /mavis/api/v1/llm/v1/messages -> 402; jalur agent cloud dengan model objek {provider_id, model_id} -> denial insufficient balance (1008); endpoint konfigurasi agent -> 404; header override -> diabaikan.
@@ -570,16 +684,25 @@ Semua baris di bawah berarti belum ada bukti, bukan berarti aman.
 4. **SEC-01** - Rate limit dua bucket per IP: api 120/menit, static 1200/menit (env POOL_RELAY_RATE_API dan POOL_RELAY_RATE_STATIC).
 5. **SEC-01** - Anti-CSRF: header Origin lintas-host -> HTTP 403.
 6. **SEC-01** - Halaman login web/login.html untuk browser tanpa key; klien API tetap dapat JSON 401.
-7. **SEC-04** - watchdog.mjs: stopTunnel() dijalankan bila relay tidak sehat - Cloudflare lalu otomatis fallback ke connector Northflank yang sehat.
-8. **SEC-04** - start-relay.ps1: Start-Process -WindowStyle Hidden (console baru) supaya relay dan watchdog kebal CTRL_C dari process group shell pemanggil.
-9. **SEC-04** - Verifikasi: watchdog.log mencatat relay mati -> nyalakan ulang -> hidup lagi dalam 1 detik.
-10. **SEC-02** - MiniMax: kembalikan error validasi generik untuk mismatch bentuk body, tanpa nama tipe internal dan tanpa offset byte.
-11. **SEC-02** - Usulkan lewat MiniMax Security Center (https://www.minimax.io/security-center/appeal) - draft siap kirim ada di docs/DISCLOSURE-minimax-m4.md.
-12. **SEC-03** - Dua bucket: api 120/menit (POST/PUT/DELETE dan path upstream), static 1200/menit (GET aset), OPTIONS tidak dihitung.
-13. **SEC-03** - Env POOL_RELAY_RATE_API dan POOL_RELAY_RATE_STATIC untuk tuning tanpa edit kode.
-14. **SEC-05** - Cloudflare dashboard: SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security -> Enable (max-age 15552000 = 180 hari, includeSubDomains off, nosniff on).
-15. **SEC-05** - Atau via API: PATCH /zones/{zone_id}/settings/security_header dengan value {max_age: 15552000, include_subdomains: false, nosniff: true}.
-16. **SEC-05** - Alternatif ringan: pastikan Always Use HTTPS aktif di zona (redirect HTTP ke HTTPS).
+7. **SEC-06** - authorized() kini FAIL-CLOSED: if (!API_KEY) return false - tanpa kunci semua path selain /health menolak dengan 401.
+8. **SEC-06** - Pesan startup diperjelas menjadi FAIL-CLOSED, bukan lagi mengimulationi semua endpoint terbuka.
+9. **SEC-06** - Guard permanen: api-key.txt ikut runtimeFiles terenkripsi (base64 gzip) di service-body.json Northflank, jadi hilang hanya bila state dir rusak.
+10. **SEC-08** - File pool-tokens.json, api-key.txt, credit-ranking.json, dan m4-accounts.json di logs/.mock-state dipindahkan ke trash (mavis-trash) - folder sekarang kosong.
+11. **SEC-08** - Guard baru logs/mock-state-guard.mjs: sanitizeTokens() dan assertSynthetic() - PoC berikutnya yang menulis ke .mock-state wajib lewat guard, token nyata ditolak dan disensor jadi mock-.
+12. **SEC-08** - Repo publik sudah punya .gitignore logs/ sehingga tidak pernah ada kebocoran ke GitHub.
+13. **SEC-04** - watchdog.mjs: stopTunnel() dijalankan bila relay tidak sehat - Cloudflare lalu otomatis fallback ke connector Northflank yang sehat.
+14. **SEC-04** - start-relay.ps1: Start-Process -WindowStyle Hidden (console baru) supaya relay dan watchdog kebal CTRL_C dari process group shell pemanggil.
+15. **SEC-04** - Verifikasi: watchdog.log mencatat relay mati -> nyalakan ulang -> hidup lagi dalam 1 detik.
+16. **SEC-07** - Cookie sesi sekarang memakai flag Secure (ditambah HttpOnly + SameSite=Lax). Untuk dev lokal lewat HTTP: env POOL_RELAY_COOKIE_SECURE=0.
+17. **SEC-07** - CORS: wildcard Access-Control-Allow-Origin dihapus total; ACAO hanya di-echo bila Origin sama dengan Host. Ditambah Referrer-Policy: no-referrer dan X-Content-Type-Options: nosniff.
+18. **SEC-07** - OPTIONS: hanya path publik yang boleh 204; path lain ikut auth gate sehingga tidak jadi oracle enumerasi.
+19. **SEC-02** - MiniMax: kembalikan error validasi generik untuk mismatch bentuk body, tanpa nama tipe internal dan tanpa offset byte.
+20. **SEC-02** - Usulkan lewat MiniMax Security Center (https://www.minimax.io/security-center/appeal) - draft siap kirim ada di docs/DISCLOSURE-minimax-m4.md.
+21. **SEC-03** - Dua bucket: api 120/menit (POST/PUT/DELETE dan path upstream), static 1200/menit (GET aset), OPTIONS tidak dihitung.
+22. **SEC-03** - Env POOL_RELAY_RATE_API dan POOL_RELAY_RATE_STATIC untuk tuning tanpa edit kode.
+23. **SEC-05** - Cloudflare dashboard: SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security -> Enable (max-age 15552000 = 180 hari, includeSubDomains off, nosniff on).
+24. **SEC-05** - Atau via API: PATCH /zones/{zone_id}/settings/security_header dengan value {max_age: 15552000, include_subdomains: false, nosniff: true}.
+25. **SEC-05** - Alternatif ringan: pastikan Always Use HTTPS aktif di zona (redirect HTTP ke HTTPS).
 
 ## 11. Appendix
 

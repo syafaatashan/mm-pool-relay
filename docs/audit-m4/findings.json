@@ -206,6 +206,135 @@
         "requests": 3,
         "result": "tanpaHSTS=1 terkonfirmasi"
       }
+    },
+    {
+      "id": "SEC-06",
+      "title": "Auth gate relay FAIL-OPEN saat API key kosong (open proxy) - ditemukan subagent M4Forge",
+      "severity": "Critical",
+      "level": "L0",
+      "impact": "quota",
+      "radius": "all",
+      "tags": [
+        "bypass-auth",
+        "public-bypass",
+        "no-rate-limit"
+      ],
+      "intended": false,
+      "cwe": "CWE-305 Authentication Bypass by Primary Weakness / CWE-287 Improper Authentication",
+      "target": "https://relay.ashan.my.id (relay milik sendiri)",
+      "endpoint": "seluruh endpoint, saat file api-key.txt tidak terbaca atau env POOL_RELAY_API_KEY kosong",
+      "capability": {
+        "bisa": "Bila file api-key.txt hilang, rusak, atau env tidak ter-set, fungsi authorized() pernah mengembalikan true untuk semua permintaan - relay jadi open proxy penuh: 9 endpoint sensitif terbuka, termasuk mint JWT identity dan turn agent yang memakai kredit pool.",
+        "batas": "Hanya aktif pada kondisi konfigurasi rusak (file hilang atau env kosong). Tidak ada temuan bahwa kondisi itu terjadi di produksi - kunci terpasang dan container punya salinan terenkripsi di runtimeFiles. Ini kondisi laten, bukan celah yang aktif saat ini.",
+        "rancai": "Rantai: file api-key.txt hilang -> authorized() return true -> AB-01 (kuota gratis) + AB-13 (mint token identity). Semua ditutup dengan fail-closed."
+      },
+      "implication": "Hacker bisa memakai komputasi LLM milik server tanpa login begitu file kunci hilang - seluruh kredit 1.900 akun pool bisa diuras tanpa dibayar. Skenario gagal-konfigurasi, bukan eksploitasi jarak jauh yang bisa dipicu langsung.",
+      "loss": "Rp 0 rupiah pada kondisi sekarang (kunci terpasang, kondisi tidak tercapai). Jika terjadi, estimasi sama dengan SEC-01. Label kepastian: belum bisa diestimasi (butuh tarif LLM internal).",
+      "fix": [
+        "authorized() kini FAIL-CLOSED: if (!API_KEY) return false - tanpa kunci semua path selain /health menolak dengan 401.",
+        "Pesan startup diperjelas menjadi FAIL-CLOSED, bukan lagi mengimulationi semua endpoint terbuka.",
+        "Guard permanen: api-key.txt ikut runtimeFiles terenkripsi (base64 gzip) di service-body.json Northflank, jadi hilang hanya bila state dir rusak."
+      ],
+      "verify": "logs/test-f01-failclosed.mjs - relay dijalankan dengan state KOSONG (tanpa api-key.txt, tanpa env): 9 path sensitif -> semua 401, hanya /health 200. TERBUKTI FAIL-CLOSED.",
+      "evidence": {
+        "request": "Menjalankan pool-relay.mjs dengan MM_ROTATE_DIR ke folder kosong tanpa api-key.txt dan tanpa env POOL_RELAY_API_KEY.",
+        "response": "Sebelum patch: authorized() mengembalikan true sehingga semua path terbuka. Sesudah patch: 9 path sensitif (agent, credit/details, user/info, user/renewal, v1/models, m4/models, v1/messages, app-status, /) -> semua HTTP 401; hanya /health -> 200.",
+        "baseline": "Harus: tanpa kunci, tolak semua.",
+        "impact": "Open proxy laten pada kondisi konfigurasi rusak.",
+        "losses": "Rp 0 pada kondisi sekarang."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "replay: jalankan relay tanpa api-key.txt lalu probe 9 path",
+        "at": "2026-12-04",
+        "requests": 10,
+        "result": "Semua 401 - fail-closed terbukti"
+      }
+    },
+    {
+      "id": "SEC-07",
+      "title": "Cookie sesi tanpa flag Secure, CORS wildcard, dan OPTIONS melewati auth gate (M4Forge)",
+      "severity": "Medium",
+      "level": "L1",
+      "impact": "none",
+      "radius": "multi",
+      "tags": [
+        "data-leak"
+      ],
+      "intended": false,
+      "cwe": "CWE-614 Sensitive Cookie Without Secure Flag / CWE-942 Permissive Cross-domain Policy / CWE-770 Throttling",
+      "target": "https://relay.ashan.my.id (relay milik sendiri)",
+      "endpoint": "seluruh respons relay (Set-Cookie, Access-Control-Allow-Origin) dan method OPTIONS",
+      "capability": {
+        "bisa": "Sebelum patch: cookie sesi dikirim tanpa flag Secure (bisa dicuri saat downgrade ke HTTP), semua respons membawa Access-Control-Allow-Origin: * sehingga situs mana pun bisa membaca respons via browser, dan OPTIONS menjawab 204 untuk semua path sehingga jadi oracle enumerasi 218 path.",
+        "batas": "Dampak nyata kecil: tanpa ACAO wildcard DAN tanpa Access-Control-Allow-Credentials, situs asing tetap tidak bisa membaca respons ber-kredensial. OPTIONS 204 hanya membocorkan keberadaan path, bukan data. Cookie tanpa Secure butuh posisi MITM aktif.",
+        "rancai": "Rantai: F-02 + F-04 + F-07 - semua kelas konfigurasi, tidak ada rantai ke entitlement."
+      },
+      "implication": "Risiko session hijacking dan pembacaan respons lintas domain - kecil karena tidak ada kredensial yang bocor lewat CORS, tapi tetap lapisan pertahanan yang hilang.",
+      "loss": "Rp 0 langsung. Estimasi konservatif Rp 0; agresif: bila cookie bocor DAN ada endpoint lintas origin, penyanggan bisa menyalahgunakan sesi. Label kepastian: estimasi asumsi.",
+      "fix": [
+        "Cookie sesi sekarang memakai flag Secure (ditambah HttpOnly + SameSite=Lax). Untuk dev lokal lewat HTTP: env POOL_RELAY_COOKIE_SECURE=0.",
+        "CORS: wildcard Access-Control-Allow-Origin dihapus total; ACAO hanya di-echo bila Origin sama dengan Host. Ditambah Referrer-Policy: no-referrer dan X-Content-Type-Options: nosniff.",
+        "OPTIONS: hanya path publik yang boleh 204; path lain ikut auth gate sehingga tidak jadi oracle enumerasi."
+      ],
+      "verify": "logs/test-f01-f04-live.mjs live -> 10/10 LULUS: cookie punya Secure+HttpOnly+SameSite, tidak ada ACAO wildcard, Origin asing tidak pernah di-echo, Referrer-Policy no-referrer, nosniff ada, OPTIONS /v1/models -> 401, OPTIONS /health -> 204.",
+      "evidence": {
+        "request": "GET /?key=<key> lalu GET /v1/models dengan Origin https://evil.example dan tanpa Origin; OPTIONS /v1/models dan OPTIONS /health.",
+        "response": "Sebelum patch: Set-Cookie tanpa Secure, ACAO * pada semua respons, OPTIONS 204 untuk semua path. Sesudah patch: Set-Cookie mm_pool_sid=REDACTED; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=604800, ACAO tidak ada, OPTIONS /v1/models -> 401, OPTIONS /health -> 204.",
+        "baseline": "Harus: Secure aktif, tanpa wildcard, OPTIONS tidak membocorkan path.",
+        "impact": "Lapisan pertahanan hilang; risiko nyata kecil.",
+        "losses": "Rp 0 langsung."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "probe header live terhadap domain publik",
+        "at": "2026-12-04",
+        "requests": 9,
+        "result": "10/10 LULUS"
+      }
+    },
+    {
+      "id": "SEC-08",
+      "title": "281 token OAuth pool nyata tersimpan di folder kerja mock-state (M4Forge)",
+      "severity": "High",
+      "level": "L2",
+      "impact": "account",
+      "radius": "multi",
+      "tags": [
+        "secret-leak",
+        "account-takeover"
+      ],
+      "intended": false,
+      "cwe": "CWE-312 Cleartext Storage of Sensitive Information / CWE-522 Insufficiently Protected Credentials",
+      "target": "disk lokal (E:/Minimax Code/Minimax-Cloud/bot-workspaces/deploy/pool-relay/logs/.mock-state/)",
+      "endpoint": "file pool-tokens.json dan api-key.txt di folder .mock-state",
+      "capability": {
+        "bisa": "Folder mock-state (dibuat PoC untuk menguji perilaku rotasi) berisi salinan 281 access token OAuth pool nyata plus salinan API key relay. Siapa pun yang membaca disk lokal (backup, sinkronisasi cloud, zip folder) memperoleh akses ke seluruh akun pool.",
+        "batas": "Repo GitHub publik TERVERIFIKASI BERSIH (28 blob, tidak ada logs/ dan tidak ada .mock-state/). Dampak hanya pada mesin lokal - tidak bocor ke internet. Token yang bocor milik akun milik sendiri sendiri.",
+        "rancai": "Rantai: F-08 (secret on disk) -> AB-01 (kuota gratis) + AB-13 (pengambilalihan akun pool). Ditemukan dan dihapus di sesi yang sama."
+      },
+      "implication": "Penyerang yang memperoleh akses ke disk (malware, backup tidak terenkripsi, folder di-share) mendapat 281 akun pool sekaligus - akses root untuk setiap akun yang pernah tersentuh.",
+      "loss": "Rp 0 rupiah secara langsung (akun-akun milik sendiri). Kerugian sebenarnya adalah risiko radius: 281 akun bisa dipakai penyanggan untuk penyalahgunaan atau melanggar aturan layanan. Tidak bisa diestimasi tanpa data internal biaya penyalahgunaan akun.",
+      "fix": [
+        "File pool-tokens.json, api-key.txt, credit-ranking.json, dan m4-accounts.json di logs/.mock-state dipindahkan ke trash (mavis-trash) - folder sekarang kosong.",
+        "Guard baru logs/mock-state-guard.mjs: sanitizeTokens() dan assertSynthetic() - PoC berikutnya yang menulis ke .mock-state wajib lewat guard, token nyata ditolak dan disensor jadi mock-.",
+        "Repo publik sudah punya .gitignore logs/ sehingga tidak pernah ada kebocoran ke GitHub."
+      ],
+      "verify": "pool-tokens.json dipindah ke trash; api-key.txt dicek identik dengan key asli lalu dipindah juga; folder .mock-state sekarang kosong; git ls-files tidak memuat logs/ maupun .mock-state/.",
+      "evidence": {
+        "request": "Baca file logs/.mock-state/pool-tokens.json di disk lokal.",
+        "response": "281 kemunculan prefiks mmoat_ (token OAuth nyata) dan api-key.txt identik dengan API key relay asli. Repo publik terverifikasi bersih.",
+        "baseline": "Folder mock harus hanya berisi token sintetis (mock-).",
+        "impact": "281 akun pool + API key relay terekspos di disk.",
+        "losses": "Rp 0 rupiah langsung (akun milik sendiri)."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "verifikasi file hilang dari disk + git ls-files check",
+        "at": "2026-12-04",
+        "requests": 2,
+        "result": "Folder .mock-state kosong; repo publik bersih"
+      }
     }
   ]
 }
