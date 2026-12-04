@@ -24,6 +24,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createActivator } from './m4-activator.mjs';
+import { createRules } from './m4-rules.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = path.join(HERE, '..', 'electron-rotate');
@@ -707,6 +708,51 @@ const activator = createActivator({
   readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
   writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
 });
+// ---- SISTEM ATURAN M4 (rule engine) ----
+// Semua akun kita diarahkan ke M4 lewat satu akun seed. Aturan ini yang menentukan
+// pemaksaan model, jalur kandidat, fallback, dan "arming" flag kredit Token Plan.
+const rules = createRules({ dir: DIR, log });
+function reqPath(req) {
+  try { return new URL(req.url || '/', 'http://relay.local').pathname; } catch (e) { return String(req.url || '/'); }
+}
+async function enforceM4Rules() {
+  const rl = rules.get();
+  const seed = await m4Seed();
+  if (!seed || !seed.accessToken) return { ok: false, reason: 'belum ada akun seed' };
+  const gid = seed.gid || '';
+  const out = { ok: true, seed: mask(String(seed.email || 'seed@m4')), gid: !!gid, actions: [] };
+  const put = async (p, b) => {
+    try {
+      const text = JSON.stringify(b);
+      const h = Object.assign({ Authorization: 'Bearer ' + seed.accessToken, accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'MiniMax Code/3.1.77' }, signHeaders(p, text));
+      if (gid) h['X-Group-Id'] = gid;
+      const r = await fetch('https://platform.minimax.io' + p, { method: 'PUT', headers: h, body: text });
+      const t = await r.text();
+      out.actions.push({ path: p, status: r.status, body: t.slice(0, 180) });
+    } catch (e) { out.actions.push({ path: p, error: String((e && e.message) || e) }); }
+  };
+  if (rl.credit && rl.credit.armCreditFirst) await put('/backend/account/token_plan_credit/credit_first_for_high_cost', { enabled: true });
+  if (rl.credit && rl.credit.armFallback) await put('/backend/account/token_plan_credit/fallback', { enabled: true });
+  try {
+    const h = Object.assign({ Authorization: 'Bearer ' + seed.accessToken, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.77' }, signHeaders('/backend/account/token_plan_credit', ''));
+    if (gid) h['X-Group-Id'] = gid;
+    const r = await fetch('https://platform.minimax.io/backend/account/token_plan_credit', { headers: h });
+    const j = await r.json().catch(() => null);
+    out.entitlements = j ? { total_credits: j.total_credits, remaining_credits: j.remaining_credits, credit_first_for_high_cost: j.enable_credit_first_for_high_cost, fallback: j.token_plan_credit_fallback_enabled } : null;
+  } catch (e) {}
+  return out;
+}
+let lastRuleEnforce = 0;
+setInterval(() => {
+  try {
+    const rl = rules.get();
+    const iv = Number((rl.credit && rl.credit.enforceIntervalMs) || 900000);
+    if (!rl.enabled || !rl.credit || !rl.credit.armCreditFirst) return;
+    if (Date.now() - lastRuleEnforce < iv) return;
+    lastRuleEnforce = Date.now();
+    enforceM4Rules().catch(() => {});
+  } catch (e) {}
+}, 60000).unref();
 let m4AccountsCache = null;
 function readM4Accounts() {
   if (m4AccountsCache) return m4AccountsCache;
@@ -758,7 +804,7 @@ async function m4Seed() {
   return data;
 }
 async function m4Candidates() {
-  const lim = Number(process.env.POOL_RELAY_M4_CANDIDATES || 6);
+  const lim = Number(process.env.POOL_RELAY_M4_CANDIDATES || (rules.get().account && rules.get().account.maxCandidates) || 6);
   const out = [];
   const seen = new Set();
   const push = (cred) => {
@@ -863,7 +909,9 @@ async function handleAnthropic(req, res, opts) {
   const o = opts || {};
   const raw = await bodyOf(req);
   let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
-  const model = o.forceModel ? o.forceModel : (body.model || DEFAULT_MODEL);
+  const rlDec = rules.evaluate({ path: reqPath(req), requestedModel: body.model, m4: !!o.m4 });
+  const useM4 = !!o.m4 || rlDec.wantsM4;
+  const model = o.forceModel ? o.forceModel : (useM4 ? rlDec.model : (body.model || DEFAULT_MODEL));
   const upstreamBody = {
     model,
     max_tokens: body.max_tokens || 1024,
@@ -874,15 +922,39 @@ async function handleAnthropic(req, res, opts) {
   };
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
-  if (o.m4) {
+  if (useM4) {
     const r = await m4Upstream(upath, upstreamBody, await m4Candidates());
     if (!r.res) {
-      const t = r.text || JSON.stringify({ error: { type: 'insufficient_balance_error', message: 'tidak ada akun pool dengan kuota M4 (butuh M-Plan)' } });
+      // Fallback sesuai aturan: hanya untuk path generic, hanya bila diizinkan.
+      if (rlDec.allowFallback && rlDec.fallbackModel) {
+        const fbBody = Object.assign({}, upstreamBody, { model: rlDec.fallbackModel });
+        const fr = await poolUpstream(upath, fbBody);
+        if (fr.res) {
+          cors(res);
+          res.setHeader('x-relay-fallback', '1');
+          res.setHeader('x-relay-model-requested', String(model));
+          res.setHeader('x-relay-model-actual', rlDec.fallbackModel);
+          res.setHeader('x-relay-rule', rlDec.reason);
+          if (!body.stream) {
+            res.writeHead(fr.res.status, { 'content-type': 'application/json; charset=utf-8' });
+            return res.end(await fr.res.text());
+          }
+          await sseStart(res);
+          const rdr = fr.res.body.getReader(); const dec2 = new TextDecoder();
+          for (;;) { const { value, done } = await rdr.read(); if (done) break; res.write(dec2.decode(value, { stream: true })); }
+          res.write('data: [DONE]\n\n');
+          return res.end();
+        }
+      }
+      const t = r.text || JSON.stringify({ error: { type: 'insufficient_balance_error', message: 'M4 butuh M-Plan atau kredit Token Plan pada akun seed (belum ada entitlemen)' } });
       cors(res);
+      res.setHeader('x-relay-model-requested', String(model));
+      res.setHeader('x-relay-rule', rlDec.reason);
       res.writeHead(r.status || 502, { 'content-type': 'application/json; charset=utf-8' });
       return res.end(t);
     }
     upstream = r.res;
+    try { res.setHeader('x-relay-model', String(model)); res.setHeader('x-relay-rule', rlDec.reason); } catch (e) {}
   } else {
     const r = await poolUpstream(upath, upstreamBody);
     if (!r.res) {
@@ -914,7 +986,9 @@ async function handleOpenAI(req, res, opts) {
   const raw = await bodyOf(req);
   let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
   const msgs = (body.messages || []).map((m) => ({ role: m.role, content: m.content }));
-  const model = o.forceModel ? o.forceModel : (body.model || DEFAULT_MODEL);
+  const rlDec = rules.evaluate({ path: reqPath(req), requestedModel: body.model, m4: !!o.m4 });
+  const useM4 = !!o.m4 || rlDec.wantsM4;
+  const model = o.forceModel ? o.forceModel : (useM4 ? rlDec.model : (body.model || DEFAULT_MODEL));
   const upstreamBody = {
     model,
     max_tokens: body.max_tokens || 1024,
@@ -923,15 +997,39 @@ async function handleOpenAI(req, res, opts) {
   };
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
-  if (o.m4) {
+  if (useM4) {
     const r = await m4Upstream(upath, upstreamBody, await m4Candidates());
     if (!r.res) {
-      const t = r.text || JSON.stringify({ error: { type: 'insufficient_balance_error', message: 'tidak ada akun pool dengan kuota M4 (butuh M-Plan)' } });
+      // Fallback sesuai aturan: hanya untuk path generic, hanya bila diizinkan.
+      if (rlDec.allowFallback && rlDec.fallbackModel) {
+        const fbBody = Object.assign({}, upstreamBody, { model: rlDec.fallbackModel });
+        const fr = await poolUpstream(upath, fbBody);
+        if (fr.res) {
+          cors(res);
+          res.setHeader('x-relay-fallback', '1');
+          res.setHeader('x-relay-model-requested', String(model));
+          res.setHeader('x-relay-model-actual', rlDec.fallbackModel);
+          res.setHeader('x-relay-rule', rlDec.reason);
+          if (!body.stream) {
+            res.writeHead(fr.res.status, { 'content-type': 'application/json; charset=utf-8' });
+            return res.end(await fr.res.text());
+          }
+          await sseStart(res);
+          const rdr = fr.res.body.getReader(); const dec2 = new TextDecoder();
+          for (;;) { const { value, done } = await rdr.read(); if (done) break; res.write(dec2.decode(value, { stream: true })); }
+          res.write('data: [DONE]\n\n');
+          return res.end();
+        }
+      }
+      const t = r.text || JSON.stringify({ error: { type: 'insufficient_balance_error', message: 'M4 butuh M-Plan atau kredit Token Plan pada akun seed (belum ada entitlemen)' } });
       cors(res);
+      res.setHeader('x-relay-model-requested', String(model));
+      res.setHeader('x-relay-rule', rlDec.reason);
       res.writeHead(r.status || 502, { 'content-type': 'application/json; charset=utf-8' });
       return res.end(t);
     }
     upstream = r.res;
+    try { res.setHeader('x-relay-model', String(model)); res.setHeader('x-relay-rule', rlDec.reason); } catch (e) {}
   } else {
     const r = await poolUpstream(upath, upstreamBody);
     if (!r.res) {
@@ -1190,6 +1288,29 @@ async function handle(req, res) {
       m4_accounts_verified: readM4Accounts().length,
       data: MODEL_LIST.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })),
     });
+  }
+
+  // ---- ATURAN PEMAKAIAN M4 (rule engine) ----
+  if (p === '/m4/rules' && (req.method === 'GET' || req.method === 'POST')) {
+    if (req.method === 'POST') {
+      if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk mengubah /m4/rules'));
+      const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
+      const next = rules.save(b && typeof b === 'object' && !Array.isArray(b) ? b : {});
+      log('aturan M4 diperbarui');
+      return json(res, 200, { ok: true, rules: next, file: rules.file });
+    }
+    const seed = await m4Seed();
+    return json(res, 200, {
+      ok: true,
+      rules: rules.get(),
+      seed: { email: seed ? mask(String(seed.email || 'seed@m4')) : null, hasToken: !!(seed && seed.accessToken), gid: !!(seed && seed.gid) },
+      decision: rules.evaluate({ path: p, requestedModel: '', m4: true })
+    });
+  }
+  if (p === '/m4/rules/enforce' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules/enforce'));
+    const out = await enforceM4Rules();
+    return json(res, 200, out);
   }
 
   // ---- Anthropic-compatible (LLM endpoint, streaming) ----
