@@ -29,7 +29,7 @@ const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
 // Lokasi modul pool: default ke folder electron-rotate (mode lokal),
 // atau POOL_RELAY_LIB (mode container Northflank: /app/lib).
 // Satu file untuk dua tempat -> tidak ada lagi file yang tertimpa saat deploy.
-const DIST = process.env.POOL_RELAY_LIB || path.join(HERE, '..', 'electron-rotate', 'dist', 'main', 'modules', 'auth', 'rotate');
+const DIST = process.env.POOL_RELAY_LIB || ROTATE; // container: /app (modul pool di app/lib)
 const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
 const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
 const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
