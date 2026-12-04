@@ -29,7 +29,7 @@ const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
 // Lokasi modul pool: default ke folder electron-rotate (mode lokal),
 // atau POOL_RELAY_LIB (mode container Northflank: /app/lib).
 // Satu file untuk dua tempat -> tidak ada lagi file yang tertimpa saat deploy.
-const DIST = process.env.POOL_RELAY_LIB || ROTATE; // container: /app (modul pool di app/lib)
+const DIST = process.env.POOL_RELAY_LIB || path.join(HERE, '..', 'electron-rotate', 'dist', 'main', 'modules', 'auth', 'rotate');
 const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
 const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
 const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
@@ -66,6 +66,7 @@ const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
 // Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
 // kredensial. Supaya tidak jadi OPEN PROXY, shell hanya dilepas kalauæ¥è®¿
 // punya API key (header/Authorization/?key=) atau cookie sesi yang ditandatangani.
+const PUBLIC_PATHS = new Set(['/health', '/chat', '/chat/', '/index.html', '/favicon.ico']);
 const SESSION_COOKIE = 'mm_pool_sid';
 const SESSION_TTL = 7 * 86400;
 function sessionSecret() {
@@ -77,7 +78,10 @@ function sessionToken(ttlSec) {
   return exp + '.' + sig;
 }
 function sessionCookie() {
-  return SESSION_COOKIE + '=' + sessionToken() + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + SESSION_TTL;
+  // Flag Secure: cookie hanya dikirim lewat HTTPS (anti pencurian cookie via HTTP/downgrade).
+  // Untuk pengembangan lokal lewat HTTP, set POOL_RELAY_COOKIE_SECURE=0.
+  const secure = process.env.POOL_RELAY_COOKIE_SECURE === '0' ? '' : '; Secure';
+  return SESSION_COOKIE + '=' + sessionToken() + '; Path=/; HttpOnly; SameSite=Lax' + secure + '; Max-Age=' + SESSION_TTL;
 }
 function validSession(tok) {
   if (!tok || !API_KEY) return false;
@@ -550,9 +554,20 @@ async function poolCredForSession(sid) {
 
 // ---------- HTTP helpers ----------
 function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // CORS ketat: TIDAK pakai wildcard. Tanpa header Origin (CLI/klien API) -> tidak ada ACAO,
+  // jadi tidak ada situs mana pun yang bisa membaca respons dari browser.
   res.setHeader('Access-Control-Allow-Headers', 'content-type, x-api-key, authorization');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+}
+function corsOrigin(res, req) {
+  const origin = String((req && req.headers && req.headers.origin) || '');
+  const host = String((req && req.headers && req.headers.host) || '');
+  if (!origin || !host) return;
+  try {
+    if (new URL(origin).host === host) res.setHeader('Access-Control-Allow-Origin', origin);
+  } catch (e) {}
 }
 function json(res, code, obj) {
   cors(res);
@@ -565,7 +580,9 @@ async function bodyOf(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 function authorized(req, url) {
-  if (!API_KEY) return true;
+  // FAIL-CLOSED: kalau API key tidak terpasang, TOLAK semua (jangan jadi open proxy).
+  // Dulu: 'if (!API_KEY) return true' -> relay jadi open proxy begitu api-key.txt hilang.
+  if (!API_KEY) return false;
   if (authMod.isAuthorized(req, API_KEY, url)) return true;
   return validSession(sessionFromReq(req));
 }
@@ -852,12 +869,15 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
   const p = url.pathname;
 
-  if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); return res.end(); }
+  // OPTIONS: hanya path publik yang boleh 204. Path lain ikut gate auth,
+  // supaya OPTIONS tidak jadi oracle enumerasi path (F-07).
+  if (req.method === 'OPTIONS') {
+    if (PUBLIC_PATHS.has(p)) { cors(res); corsOrigin(res, req); res.writeHead(204); return res.end(); }
+  }
 
   // ---------- AUTH GATE GLOBAL ----------
   // Hanya /health (minim), /chat (shell statis) dan /favicon.ico yang publik.
   // Semua path lain WAJIB punya API key atau cookie sesi -> mencegah open proxy.
-  const PUBLIC_PATHS = new Set(['/health', '/chat', '/chat/', '/index.html', '/favicon.ico']);
   if (!PUBLIC_PATHS.has(p)) {
     const qKey = url.searchParams.get('key');
     if (p === '/' && qKey && API_KEY && qKey === API_KEY) {
@@ -1143,7 +1163,7 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, HOST, () => {
   log('pool-relay listen di http://' + HOST + ':' + PORT);
-  log('api key pool: ' + (API_KEY ? 'terpasang (wajib untuk semua endpoint)' : 'TIDAK ADA - semua endpoint terbuka!'));
+  log('api key pool: ' + (API_KEY ? 'terpasang (wajib untuk semua endpoint)' : 'TIDAK ADA - FAIL-CLOSED: semua endpoint selain /health akan menolak (401). Perbaiki file api-key.txt atau set POOL_RELAY_API_KEY.'));
   log('upstream: https://agent.minimax.io (server MiniMax asli)');
   log('app asli   : / (proxy ke agent.minimax.io)   chat ringkas: /chat');
 });
