@@ -35,6 +35,16 @@ const DEFAULTS = {
       strict: false
     }
   },
+  // Metering & penagihan lokal (di luar server MiniMax): biaya dihitung dari
+  // 'usage' respons memakai harga API resmi; kuota per tenant ditegakkan.
+  metering: {
+    enabled: true,
+    enforce: true,
+    currency: 'USD',
+    dailyCostPerTenant: 1.0,
+    monthlyCostPerTenant: 10.0,
+    dailyTokensPerTenant: 2000000
+  },
   guards: {
     maxAttempts: 6,
     blockWhenNoEntitlement: true,

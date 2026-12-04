@@ -27,6 +27,7 @@ import { createActivator } from './m4-activator.mjs';
 import { createRules } from './m4-rules.mjs';
 import { createCreditService } from './m4-credits.mjs';
 import { createCreditEngine } from './m4-credit-engine.mjs';
+import { createUsageMeter } from './m4-usage-meter.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = path.join(HERE, '..', 'electron-rotate');
@@ -723,6 +724,20 @@ const creditService = createCreditService({
 // FITUR OWNER: konversi type-2 -> type-1-equivalent di pembukuan kita sendiri +
 // rationing per akun + akuntansi biaya M4 per request (harga API resmi MiniMax).
 const creditEngine = createCreditEngine({ dir: DIR, log, mask, rules });
+// Metering & penagihan usage LLM di luar server MiniMax: biaya dihitung dari
+// 'usage' respons memakai harga API resmi, dicatat lokal per tenant, kuota ditegakkan.
+const usageMeter = createUsageMeter({ dir: DIR, log, rules });
+function tenantOf(req) {
+  try {
+    const h = req.headers || {};
+    const t = h['x-tenant-id'] || h['x-tenant'] || h['x-client-id'];
+    if (t) return String(t).slice(0, 64);
+    const k = h['x-api-key'] || (String(h.authorization || '').toLowerCase().startsWith('bearer ') ? String(h.authorization).slice(7) : '');
+    if (k) return 'key:' + crypto.createHash('sha256').update(String(k)).digest('hex').slice(0, 12);
+    const ip = (req.socket && req.socket.remoteAddress) || 'lokal';
+    return 'ip:' + String(ip);
+  } catch (e) { return 'unknown'; }
+}
 function reqPath(req) {
   try { return new URL(req.url || '/', 'http://relay.local').pathname; } catch (e) { return String(req.url || '/'); }
 }
@@ -981,6 +996,11 @@ async function handleAnthropic(req, res, opts) {
   const o = opts || {};
   const raw = await bodyOf(req);
   let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
+  const tenant = tenantOf(req);
+  const quota = usageMeter.quotaOf(tenant);
+  if (usageMeter.config().enabled && usageMeter.config().enforce && quota.exceededAny) {
+    return json(res, 429, { error: { type: 'quota_exceeded', message: 'kuota usage tenant ' + tenant + ' habis', quota: quota } });
+  }
   const rlDec = rules.evaluate({ path: reqPath(req), requestedModel: body.model, m4: !!o.m4 });
   const useM4 = !!o.m4 || rlDec.wantsM4;
   const model = o.forceModel ? o.forceModel : (useM4 ? rlDec.model : (body.model || DEFAULT_MODEL));
@@ -1012,11 +1032,14 @@ async function handleAnthropic(req, res, opts) {
           res.setHeader('x-relay-model-actual', rlDec.fallbackModel);
           res.setHeader('x-relay-rule', rlDec.reason);
           if (!body.stream) {
+            const ftext = await fr.res.text();
+            try { const fj = JSON.parse(ftext); if (fj && fj.usage) { const um = usageMeter.record({ tenant: tenant, model: fj.model || rlDec.fallbackModel, usage: fj.usage, account: null, source: 'relay-fallback' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens)); } } catch (e) {}
             res.writeHead(fr.res.status, { 'content-type': 'application/json; charset=utf-8' });
-            return res.end(await fr.res.text());
+            return res.end(ftext);
           }
           await sseStart(res);
-          const rdr = fr.res.body.getReader(); const dec2 = new TextDecoder();
+          const fsrc = sniffUsage(fr.res.body, (u) => { try { usageMeter.record({ tenant: tenant, model: rlDec.fallbackModel, usage: u, account: null, source: 'relay-fallback' }); } catch (e) {} });
+          const rdr = fsrc.getReader(); const dec2 = new TextDecoder();
           for (;;) { const { value, done } = await rdr.read(); if (done) break; res.write(dec2.decode(value, { stream: true })); }
           res.write('data: [DONE]\n\n');
           return res.end();
@@ -1045,14 +1068,23 @@ async function handleAnthropic(req, res, opts) {
   if (!body.stream) {
     cors(res);
     const txt = await upstream.text();
-    if (m4Account && creditEngine.config().enabled) {
-      try { const jj = JSON.parse(txt); if (jj && jj.usage) { const ch = creditEngine.charge(m4Account, jj.usage); if (ch) { res.setHeader('x-relay-m4-cost', String(ch.cost)); res.setHeader('x-relay-budget-remaining', String(ch.remaining)); log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } } } catch (e) {}
-    }
+    try {
+      const jj = JSON.parse(txt);
+      if (jj && jj.usage) {
+        const um = usageMeter.record({ tenant: tenant, model: jj.model || model, usage: jj.usage, account: m4Account, source: 'relay' });
+        res.setHeader('x-relay-usage-cost', String(um.cost));
+        res.setHeader('x-relay-usage-tokens', String(um.totalTokens));
+        if (m4Account && creditEngine.config().enabled) {
+          const ch = creditEngine.charge(m4Account, jj.usage);
+          if (ch) { res.setHeader('x-relay-m4-cost', String(ch.cost)); res.setHeader('x-relay-budget-remaining', String(ch.remaining)); log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); }
+        }
+      }
+    } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(txt);
   }
   await sseStart(res);
-  const src = (m4Account && creditEngine.config().enabled) ? sniffUsage(upstream.body, (u) => { try { const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } catch (e) {} }) : upstream.body;
+  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } } catch (e) {} });
   const reader = src.getReader(); const dec = new TextDecoder();
   for (;;) {
     const { value, done } = await reader.read();
@@ -1068,6 +1100,11 @@ async function handleOpenAI(req, res, opts) {
   const raw = await bodyOf(req);
   let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
   const msgs = (body.messages || []).map((m) => ({ role: m.role, content: m.content }));
+  const tenant = tenantOf(req);
+  const quota = usageMeter.quotaOf(tenant);
+  if (usageMeter.config().enabled && usageMeter.config().enforce && quota.exceededAny) {
+    return json(res, 429, { error: { type: 'quota_exceeded', message: 'kuota usage tenant ' + tenant + ' habis', quota: quota } });
+  }
   const rlDec = rules.evaluate({ path: reqPath(req), requestedModel: body.model, m4: !!o.m4 });
   const useM4 = !!o.m4 || rlDec.wantsM4;
   const model = o.forceModel ? o.forceModel : (useM4 ? rlDec.model : (body.model || DEFAULT_MODEL));
@@ -1097,11 +1134,14 @@ async function handleOpenAI(req, res, opts) {
           res.setHeader('x-relay-model-actual', rlDec.fallbackModel);
           res.setHeader('x-relay-rule', rlDec.reason);
           if (!body.stream) {
+            const ftext = await fr.res.text();
+            try { const fj = JSON.parse(ftext); if (fj && fj.usage) { const um = usageMeter.record({ tenant: tenant, model: fj.model || rlDec.fallbackModel, usage: fj.usage, account: null, source: 'relay-fallback' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens)); } } catch (e) {}
             res.writeHead(fr.res.status, { 'content-type': 'application/json; charset=utf-8' });
-            return res.end(await fr.res.text());
+            return res.end(ftext);
           }
           await sseStart(res);
-          const rdr = fr.res.body.getReader(); const dec2 = new TextDecoder();
+          const fsrc = sniffUsage(fr.res.body, (u) => { try { usageMeter.record({ tenant: tenant, model: rlDec.fallbackModel, usage: u, account: null, source: 'relay-fallback' }); } catch (e) {} });
+          const rdr = fsrc.getReader(); const dec2 = new TextDecoder();
           for (;;) { const { value, done } = await rdr.read(); if (done) break; res.write(dec2.decode(value, { stream: true })); }
           res.write('data: [DONE]\n\n');
           return res.end();
@@ -1137,6 +1177,7 @@ async function handleOpenAI(req, res, opts) {
       else if (aj.choices && aj.choices[0]) textOut = (aj.choices[0].message || {}).content || '';
     }
     const usage = (aj && aj.usage) || {};
+    try { if (aj && aj.usage) { const um = usageMeter.record({ tenant: tenant, model: aj.model || model, usage: aj.usage, account: m4Account, source: 'relay' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens)); } } catch (e) {}
     const openaiShape = {
       id: 'chatcmpl-' + Date.now(),
       object: 'chat.completion',
@@ -1444,6 +1485,27 @@ async function handle(req, res) {
     }
     const m4 = await fetch('http://127.0.0.1:' + PORT + '/m4/status').then((x) => x.json()).catch(() => null);
     return json(res, 200, { ok: true, results: results, seeded: seeded, activated: verified, liveTest: liveTest, m4: m4, summary: creditService.summary() });
+  }
+
+  // ---- PENAGIHAN USAGE LOKAL (di luar server MiniMax) ----
+  if (p === '/m4/usage' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage'));
+    return json(res, 200, { ok: true, usage: usageMeter.summary(new URL(req.url, 'http://x').searchParams.get('period') || null) });
+  }
+  if (p === '/m4/usage/invoice' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage/invoice'));
+    const q = new URL(req.url, 'http://x').searchParams;
+    const inv = usageMeter.invoice(q.get('tenant') || null, q.get('period') || null);
+    if ((q.get('format') || '').toLowerCase() === 'csv') {
+      const csv = usageMeter.csv(inv);
+      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="m4-invoice-' + inv.period + '.csv"' });
+      return res.end(csv);
+    }
+    return json(res, 200, { ok: true, invoice: inv });
+  }
+  if (p === '/m4/usage/quota' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage/quota'));
+    return json(res, 200, { ok: true, quota: usageMeter.quotaOf(new URL(req.url, 'http://x').searchParams.get('tenant') || 'anonymous') });
   }
 
   // ---- FITUR OWNER: konversi type-2 -> type-1 (d luar jalur resmi) ----
