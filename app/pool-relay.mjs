@@ -1,4 +1,4 @@
-﻿// pool-relay.mjs - Relay web untuk agent.minimax.io memakai credit POOL.
+// pool-relay.mjs - Relay web untuk agent.minimax.io memakai credit POOL.
 //
 // FUNGSI
 //   1) Web chat (satu halaman) untuk agent MiniMax (Mavis cloud agent),
@@ -26,11 +26,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createActivator } from './m4-activator.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
+const ROTATE = path.join(HERE, '..', 'electron-rotate');
 // Lokasi modul pool: default ke folder electron-rotate (mode lokal),
 // atau POOL_RELAY_LIB (mode container Northflank: /app/lib).
 // Satu file untuk dua tempat -> tidak ada lagi file yang tertimpa saat deploy.
-const DIST = process.env.POOL_RELAY_LIB || ROTATE; // container: /app (modul pool di app/lib)
+const DIST = process.env.POOL_RELAY_LIB || path.join(HERE, '..', 'electron-rotate', 'dist', 'main', 'modules', 'auth', 'rotate');
 const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
 const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
 const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
@@ -730,8 +730,13 @@ async function m4Upstream(path, upstreamBody, candidates) {
       const t = await res.text();
       last = betterError(last, { status: res.status, res: null, text: t, account: cred.email });
       if (res.status === 401) markBadAccount(cred.email);
-      // 402 / 50110 = kuota M-Plan akun ini habis -> lepas dari daftar, coba akun lain.
-      if (res.status === 402 || t.indexOf('50110') !== -1) activator.markExhausted(cred.email);
+      // Klasifikasi gate:
+      //   50110            -> kuota M-Plan HABIS -> karantina + lepas dari daftar
+      //   402 tanpa 50110  -> akun TIDAK PUNYA langganan M-Plan -> lepas dari daftar,
+      //                       JANGAN karantina (bukan masalah kuota)
+      const quotaExhausted = t.indexOf('50110') !== -1;
+      if (quotaExhausted) activator.markExhausted(cred.email);
+      else if (res.status === 402) activator.markNoSubscription(cred.email);
       activator.recordUse(cred.email, res.status, t);
       log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;

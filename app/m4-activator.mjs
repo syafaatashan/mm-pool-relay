@@ -148,6 +148,7 @@ export function createActivator(opts) {
       const f = fleet[email];
       if (!f) continue;
       if (f.quarantinedUntil && f.quarantinedUntil > now) continue;
+      if (f.noSubscription) continue;
       if (f.weeklyPct === 0 && !f.unlimited) continue;
       const score = f.unlimited ? 1000 : (f.weeklyPct === null || f.weeklyPct === undefined ? 1 : f.weeklyPct);
       live.push({ email, score, lastUsed: f.lastUsed || 0, f });
@@ -177,7 +178,7 @@ export function createActivator(opts) {
         const prev = fleet[email] || {};
         fleet[email] = Object.assign({}, prev, {
           weeklyPct: q.weeklyPct, intervalPct: q.intervalPct, unlimited: !!q.unlimited,
-          modelName: q.modelName, checkedAt: Date.now(),
+          modelName: q.modelName, checkedAt: Date.now(), noSubscription: false, hasQuota: true,
           quarantinedUntil: q.active ? 0 : (prev.quarantinedUntil || 0),
         });
         log('M-Plan aktif: ' + mask(email) + ' weekly=' + q.weeklyPct + '% interval=' + q.intervalPct + '%' + (q.unlimited ? ' unlimited' : ''));
@@ -214,6 +215,7 @@ export function createActivator(opts) {
     for (const email of (st.accounts || [])) {
       if (out.length >= 8) break;
       const f = fleet[email];
+      if (f && f.noSubscription) continue;
       if (f && !f.unlimited && f.weeklyPct === 0) continue;
       if (f && f.quarantinedUntil && f.quarantinedUntil > nowMs) continue;
       const tok = await freshToken(email);
@@ -234,15 +236,31 @@ export function createActivator(opts) {
     const f = Object.assign({}, fleet[email] || { calls: 0 });
     f.calls = Number(f.calls || 0) + 1;
     f.lastUsed = Date.now();
-    if (status === 402 || (bodyText && String(bodyText).indexOf('50110') !== -1)) {
-      // kuota habis -> karantina 30 menit (kuota mungkin reset)
+    const body = String(bodyText || '');
+    // Klasifikasi PENTING: 402 tanpa 50110 = TIDAK PUNYA langganan M-Plan
+    // (insufficient_balance_error 1008). 50110 = langganan ADA tapi kuotanya habis.
+    // Memperlakukan keduanya sebagai "quota-exhausted" membuat akun tanpa
+    // langganan dikarantina 30 menit dan weeklyPct dipaksa 0 ->_next verify
+    // salah klassifikasi dan akun M-Plan asli ikut tersingkir.
+    const quotaExhausted = body.indexOf('50110') !== -1;
+    const noSubscription = status === 402 && !quotaExhausted;
+    if (quotaExhausted) {
+      // kuota M-Plan habis -> karantina 30 menit (kuota mungkin reset)
       f.quarantinedUntil = Date.now() + 30 * 60 * 1000;
       f.lastError = 'quota-exhausted';
+      f.noSubscription = false;
       if (f.weeklyPct !== null && f.weeklyPct !== undefined) f.weeklyPct = 0;
+    } else if (noSubscription) {
+      // tidak punya langganan M-Plan -> jangan dikarantina, jangan dipaksa weeklyPct=0
+      f.lastError = 'no-subscription';
+      f.noSubscription = true;
+      f.hasQuota = false;
     } else if (status === 401) {
       f.lastError = 'token-invalid';
+      f.noSubscription = false;
     } else if (status === 200) {
       f.lastError = '';
+      f.noSubscription = false;
       if (!f.unlimited && f.weeklyPct !== null && f.weeklyPct !== undefined) {
         f.weeklyPct = Math.max(0, f.weeklyPct - 1);
       }
@@ -272,6 +290,26 @@ export function createActivator(opts) {
     log('M4 kuota habis untuk ' + mask(email) + ' -> dilepas dari daftar');
   }
 
+  // 402 tanpa 50110 = akun TIDAK punya langganan M-Plan. Lepas dari daftar
+  // terverifikasi, tapi JANGAN karantina (bukan masalah kuota) dan jangan
+  // sentuh weeklyPct (nilainya sudah null/undefined).
+  function markNoSubscription(email) {
+    const st = readState();
+    const accounts = st.accounts.filter((e) => e !== email);
+    const pinned = st.pinned && st.pinned.email === email ? null : st.pinned;
+    const fleet = fleetOf(st);
+    const prev = fleet[email] || {};
+    fleet[email] = Object.assign({}, prev, {
+      lastError: 'no-subscription',
+      noSubscription: true,
+      hasQuota: false,
+      quarantinedUntil: 0,
+      checkedAt: Date.now(),
+    });
+    writeState({ accounts, pinned, updatedAt: Date.now(), fleet });
+    log('M4 ' + mask(email) + ' -> 402 tanpa langganan M-Plan, dilepas dari daftar (bukan karantina)');
+  }
+
   function fleetStatus() {
     const st = state || readState();
     const fleet = fleetOf(st);
@@ -288,12 +326,13 @@ export function createActivator(opts) {
         quarantined: !!(f.quarantinedUntil && f.quarantinedUntil > now),
         quarantinedUntil: f.quarantinedUntil || 0,
         lastError: f.lastError || '',
+        noSubscription: !!f.noSubscription,
       };
     });
     rows.sort((a, b) => (b.weeklyPct || 0) - (a.weeklyPct || 0));
     return {
       accounts: rows.length,
-      withQuota: rows.filter((r) => (r.weeklyPct || 0) > 0 || r.unlimited).length,
+      withQuota: rows.filter((r) => !r.noSubscription && ((r.weeklyPct || 0) > 0 || r.unlimited)).length,
       quarantined: rows.filter((r) => r.quarantined).length,
       totalCalls: rows.reduce((s, r) => s + (r.calls || 0), 0),
       pinned: st.pinned ? st.pinned.email : null,
@@ -314,5 +353,5 @@ export function createActivator(opts) {
     };
   }
 
-  return { readState, writeState, quotaOf, refreshOAuth, freshToken, verify, ensureFresh, markExhausted, status, fleetStatus, pickCandidates, recordUse, STATE_FILE };
+  return { readState, writeState, quotaOf, refreshOAuth, freshToken, verify, ensureFresh, markExhausted, markNoSubscription, status, fleetStatus, pickCandidates, recordUse, STATE_FILE };
 }
