@@ -270,18 +270,57 @@ function tokenOf(email) {
   } catch (e) {}
   return null;
 }
+// Mapping device -> akun HARUS deterministik: domain dilayani 2 instance
+// (laptop + Northflank) dan Cloudflare membagi request ke keduanya.
+// Kalau tiap instance memilih akun berbeda untuk device yang sama ->
+// "session ownership denied". Jadi: hash(device) -> index ke daftar akun .env
+// (file yang sama di kedua instance) -> akun selalu sama.
+const ACCOUNTS_FILE = process.env.MM_ROTATE_ACCOUNTS ||
+  (process.platform === 'win32' ? path.join(os.homedir(), 'Desktop', '.env') : '/app/state/accounts.env');
+let accountList = null;
+function poolAccountList() {
+  if (accountList) return accountList;
+  try {
+    const raw = fs.readFileSync(ACCOUNTS_FILE, 'utf8');
+    accountList = raw.split(/\r?\n/).map((l) => l.trim())
+      .filter((l) => l.includes('@') && l.includes('|')).map((l) => l.split('|')[0].trim())
+      .filter((e) => e.includes('@')).sort();
+  } catch (e) { accountList = []; }
+  return accountList;
+}
+function deterministicAccount(key) {
+  const list = poolAccountList();
+  if (!list.length) return null;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return list[h % list.length];
+}
+async function credForEmail(email) {
+  if (!email) return null;
+  let cred = tokenOf(email);
+  if (cred) return cred;
+  const all = Object.keys(poolMod.readPoolTokens(DIR) || {});
+  try {
+    const p = await poolMod.poolCredential(DIR, { exclude: all.filter((e) => e !== email), minCredit: 1, log: () => {} });
+    if (p && p.email === email) return { email, token: p.token };
+  } catch (e) {}
+  return null;
+}
 async function deviceCred(key) {
   if (!key) return null;
-  const email = deviceAccounts[key];
-  let cred = email ? tokenOf(email) : null;
+  const email = deviceAccounts[key] || deterministicAccount(key);
+  if (!email) return null;
+  let cred = await credForEmail(email);
   if (!cred) {
+    // akun pilihan deterministik bermasalah/kering -> pakai akun pool lain
     const used = [...new Set(Object.values(deviceAccounts))];
     const p = await poolMod.poolCredential(DIR, { exclude: used, minCredit: Number(process.env.POOL_RELAY_MIN_CREDIT || 20), log: () => {} });
     if (!p) return null;
     deviceAccounts[key] = p.email; saveDevices();
-    log('device ' + key.slice(0, 18) + ' -> akun pool ' + String(p.email).slice(0, 4) + '***');
-    cred = { email: p.email, token: p.token };
+    log('device ' + key.slice(0, 18) + ' -> akun pool ' + String(p.email).slice(0, 4) + '*** (rotasi)');
+    return { email: p.email, token: p.token };
   }
+  deviceAccounts[key] = email;
   return cred;
 }
 const OWNER_FILE = path.join(DIR, 'app-session-owners.json');
