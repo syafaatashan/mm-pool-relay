@@ -1103,6 +1103,24 @@ async function handle(req, res) {
     const rank = (poolMod.readPoolRanking(DIR) || []).map((a) => a.email).filter(Boolean);
     const st = activator.readState();
     const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
+    // Seed (akun ber-M-Plan) WAJIB ikut dicek: tanpa ini verify selalu 0
+    // walau seed sudah punya langganan -> M4 tak pernah aktif.
+    const seed = await m4Seed();
+    if (seed && seed.email) {
+      try {
+        const pool = poolMod.readPoolTokens(DIR) || {};
+        const rec = pool[seed.email] || {};
+        if (rec.accessToken !== seed.accessToken || !rec.refreshToken) {
+          rec.accessToken = seed.accessToken;
+          rec.refreshToken = seed.refreshToken || '';
+          rec.expiresAtMs = Number(seed.expiresAtMs || 0);
+          pool[seed.email] = rec;
+          poolMod.writePoolTokens(DIR, pool);
+          log('M4 seed didaftarkan ke pool tokens: ' + mask(seed.email));
+        }
+        if (!cands.includes(seed.email)) cands.unshift(seed.email);
+      } catch (e) { log('WARN daftarkan seed: ' + String(e && e.message)); }
+    }
     const r = await activator.verify(cands);
     return json(res, 200, { verified: r.accounts.length, accounts: r.accounts, pinned: r.pinned ? { email: r.pinned.email, quota: r.pinned.quota } : null });
   }

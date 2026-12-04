@@ -91,20 +91,28 @@ export function createActivator(opts) {
       let j = null; try { j = JSON.parse(t); } catch (e) {}
       const br = (j && j.base_resp) || {};
       const code = Number(br.status_code || 0);
-      const rem = j && j.data && Array.isArray(j.data.model_remains) ? j.data.model_remains : null;
+      // BENTUK RESPONS NYATA: `model_remains` di TOP-LEVEL (bukan j.data.*).
+      // Versi lama hanya baca j.data.model_remains -> selalu null -> aktivator
+      // selalu menyimpulkan "tak punya kuota" walau akun SUDAH punya M-Plan.
+      let rem = null;
+      if (j && Array.isArray(j.model_remains)) rem = j.model_remains;
+      else if (j && j.data && Array.isArray(j.data.model_remains)) rem = j.data.model_remains;
       if (!rem || !rem.length) {
         return { active: false, hasQuota: false, code, msg: String(br.status_msg || ''), weeklyPct: null, intervalPct: null };
       }
       let weekly = null, interval = null, weeklyUnlimited = false, intervalUnlimited = false, modelName = '';
+      const pick = (o, names) => { for (const n of names) { if (o[n] !== undefined && o[n] !== null) return o[n]; } return undefined; };
       for (const it of rem) {
         if (!it || typeof it !== 'object') continue;
-        if (!modelName) modelName = String(it.model_name || '');
-        const wp = it.current_weekly_remaining_percent;
-        const ip = it.current_interval_remaining_percent;
+        if (!modelName) modelName = String(pick(it, ['model_name', 'model_id', 'name', 'model']) || '');
+        const wp = pick(it, ['current_weekly_remaining_percent', 'weekly_remaining_percent', 'current_weekly_percent', 'remaining_percent']);
+        const ip = pick(it, ['current_interval_remaining_percent', 'interval_remaining_percent', 'current_interval_percent']);
         if (wp !== undefined && wp !== null) weekly = Number(wp);
         if (ip !== undefined && ip !== null) interval = Number(ip);
-        if (it.current_weekly_status === 3) weeklyUnlimited = true;
-        if (it.current_interval_status === 3) intervalUnlimited = true;
+        const ws = pick(it, ['current_weekly_status', 'weekly_status', 'current_status']);
+        const is = pick(it, ['current_interval_status', 'interval_status']);
+        if (ws === 3 || ws === '3') weeklyUnlimited = true;
+        if (is === 3 || is === '3') intervalUnlimited = true;
       }
       const unlimited = weeklyUnlimited || intervalUnlimited;
       const usable = unlimited || (weekly !== null && weekly > 0) || (weekly === null && interval !== null && interval > 0);
