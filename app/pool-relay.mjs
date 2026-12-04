@@ -199,10 +199,22 @@ async function appIdentityInfo() {
 // Kandidat akun pool untuk probing (cari pemilik sesi / merge daftar task).
 async function candidateCreds(n) {
   const out = [];
-  const used = new Set(Object.values(appSessions));
+  const toks = poolMod.readPoolTokens(DIR) || {};
+  const now = Date.now();
+  // 1) dulu akun yang PUNYA sesi (peluang besar itu owner-nya)
+  const owners = [...new Set(Object.values(sessionOwners))];
+  for (const email of owners) {
+    const rec = toks[email];
+    if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs > now)) {
+      out.push({ email, token: rec.accessToken });
+      if (out.length >= n) return out;
+    }
+  }
+  // 2) lalu kandidat pool lain
+  const used = new Set([...Object.values(appSessions), ...owners]);
   const pinned = pinnedAppEmail(); if (pinned) used.add(pinned);
   const minCredit = Number(process.env.POOL_RELAY_MIN_CREDIT || 20);
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; out.length < n; i++) {
     const p = await poolMod.poolCredential(DIR, { exclude: [...used, ...out.map((x) => x.email)], minCredit, log: () => {} });
     if (!p) break;
     out.push({ email: p.email, token: p.token });
@@ -216,19 +228,16 @@ async function mergeCreds(n) {
   return out;
 }
 async function ownerCred(sid) {
-  const email = appSessions[sid];
-  if (!email) {
-    // cari di akun tambahan (akun pribadi)
-    try {
-      const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
-      for (const [em, rec] of Object.entries(extra || {})) {
-        if (rec && rec.accessToken) { appSessions[sid] = em; saveAppSessions(); return { email: em, token: rec.accessToken }; }
-      }
-    } catch (e) {}
-    return null;
-  }
-  const rec = poolMod.readPoolTokens(DIR)[email];
-  if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > Date.now())) return { email, token: rec.accessToken };
+  const email = appSessions[sid] || sessionOwners[sid];
+  if (!email) return null;
+  const now = Date.now();
+  const rec = (poolMod.readPoolTokens(DIR) || {})[email];
+  if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > now)) return { email, token: rec.accessToken };
+  try {
+    const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
+    const ex = (extra || {})[email];
+    if (ex && ex.accessToken && (!ex.expiresAtMs || ex.expiresAtMs - 60000 > now)) return { email, token: ex.accessToken, webToken: !!ex.webToken };
+  } catch (e) {}
   return null;
 }
 function recordSession(sid, email) {
@@ -240,6 +249,45 @@ function recordSession(sid, email) {
 // ---------- Merge daftar task dari SELURUH akun pool (semua halaman) ----------
 const TREE_Q = '?client=desktop&device_platform=web&biz_id=3&app_id=3001&version_code=22201&timezone_offset=28800&is_desktop=1&desktop_version=3.1.19&sys_language=en&lang=en';
 let treeCache = { at: 0, sessions: [] };
+// Index session -> akun pemilik (dibangun dari scan tree semua akun).
+// dipakai supaya instance mana pun (laptop / Northflank) tahu pemilik sebuah sesi
+// dan tidak kena 403 ownership_denied.
+// Device -> akun pool (sticky). ID agent (Mavis) bersifat per-akun:
+// app ambil daftar agent dari akun A lalu buat sesi harus PAKAI akun A juga,
+// kalau proxy rotasi di tengah jalan -> "session ownership denied".
+const DEVICE_FILE = path.join(DIR, 'app-device-accounts.json');
+let deviceAccounts = {};
+try { deviceAccounts = JSON.parse(fs.readFileSync(DEVICE_FILE, 'utf8')) || {}; } catch (e) {}
+function saveDevices() { try { fs.writeFileSync(DEVICE_FILE, JSON.stringify(deviceAccounts)); } catch (e) {} }
+function tokenOf(email) {
+  const now = Date.now();
+  const rec = (poolMod.readPoolTokens(DIR) || {})[email];
+  if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > now)) return { email, token: rec.accessToken };
+  try {
+    const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
+    const ex = (extra || {})[email];
+    if (ex && ex.accessToken && (!ex.expiresAtMs || ex.expiresAtMs - 60000 > now)) return { email, token: ex.accessToken, webToken: !!ex.webToken };
+  } catch (e) {}
+  return null;
+}
+async function deviceCred(key) {
+  if (!key) return null;
+  const email = deviceAccounts[key];
+  let cred = email ? tokenOf(email) : null;
+  if (!cred) {
+    const used = [...new Set(Object.values(deviceAccounts))];
+    const p = await poolMod.poolCredential(DIR, { exclude: used, minCredit: Number(process.env.POOL_RELAY_MIN_CREDIT || 20), log: () => {} });
+    if (!p) return null;
+    deviceAccounts[key] = p.email; saveDevices();
+    log('device ' + key.slice(0, 18) + ' -> akun pool ' + String(p.email).slice(0, 4) + '***');
+    cred = { email: p.email, token: p.token };
+  }
+  return cred;
+}
+const OWNER_FILE = path.join(DIR, 'app-session-owners.json');
+let sessionOwners = {};
+try { sessionOwners = JSON.parse(fs.readFileSync(OWNER_FILE, 'utf8')) || {}; } catch (e) {}
+function saveSessionOwners() { try { fs.writeFileSync(OWNER_FILE, JSON.stringify(sessionOwners)); } catch (e) {} }
 const TREE_SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
 const treeEnc = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 function treeSign(pq, body) {
@@ -304,14 +352,19 @@ async function mergeTree() {
   const results = await Promise.all(creds.map((c) => fetchTree(c, Number(process.env.POOL_RELAY_TREE_PAGES || 30)).catch(() => [])));
   const seen = new Set();
   const sessions = [];
-  for (const arr of results) {
+  let ownerChanged = false;
+  results.forEach((arr, idx) => {
+    const owner = creds[idx] && creds[idx].email;
     for (const s of arr) {
       const id = String(((s || {}).session || {}).session_id || ((s || {}).session || {}).id || '');
-      if (!id || seen.has(id)) continue;
+      if (!id) continue;
+      if (owner && sessionOwners[id] !== owner) { sessionOwners[id] = owner; ownerChanged = true; }
+      if (seen.has(id)) continue;
       seen.add(id);
       sessions.push(s);
     }
-  }
+  });
+  if (ownerChanged) saveSessionOwners();
   treeCache = { at: Date.now(), sessions };
   log('merge tree: ' + sessions.length + ' task dari ' + creds.length + ' akun pool');
   return sessions;
@@ -322,6 +375,7 @@ const APP_CTX = {
   identity: () => appIdentityInfo(),
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
+  deviceCred: (k) => deviceCred(k),
   mergeCreds: (n) => mergeCreds(n),
   mergeTree: () => mergeTree(),
   ownerCred: (sid) => ownerCred(sid),

@@ -135,16 +135,19 @@ export async function handleAppProxy(req, res, url, ctx) {
   const sid = sidFrom(url);
   const isCreate = method === 'POST' && /\/session$/.test(url.pathname);
 
+  // Akun "sticky" per device (uuid/device_id) -> daftar agent & pembuatan sesi
+  // harus konsisten, kalau tidak akan kena ownership_denied.
+  const devKey = url.searchParams.get('uuid') ? 'uuid:' + url.searchParams.get('uuid')
+    : (url.searchParams.get('device_id') ? 'did:' + url.searchParams.get('device_id') : null);
+  const devCred = devKey ? await ctx.deviceCred(devKey) : null;
   let candidates = [];
   if (sid) {
     const owner = await ctx.ownerCred(sid);
     if (owner) candidates.push(owner);
-    candidates.push(...(await ctx.candidateCreds(4)));
-  } else if (isCreate) {
-    const c = await ctx.poolCred();
-    if (c) candidates.push(c);
+    if (devCred) candidates.push(devCred);
     candidates.push(...(await ctx.candidateCreds(3)));
   } else {
+    if (devCred) candidates.push(devCred);
     const c = await ctx.poolCred();
     if (c) candidates.push(c);
     candidates.push(...(await ctx.candidateCreds(2)));
@@ -170,15 +173,17 @@ export async function handleAppProxy(req, res, url, ctx) {
         h['authorization'] = 'Bearer ' + cred.token;
       }
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyBuf || undefined });
-      if (upstream.status !== 403) { usedCred = cred; break; }
-      lastErr = '403 ownership_denied';
+      // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
+      if (![401, 402, 403].includes(upstream.status)) { usedCred = cred; break; }
+      lastErr = upstream.status + (upstream.status === 403 ? ' ownership_denied' : upstream.status === 402 ? ' insufficient_credit' : ' invalid_token');
       try { await upstream.body && upstream.body.cancel(); } catch (e) {}
       upstream = null;
     } catch (e) { lastErr = (e && e.message) || 'error'; }
   }
   if (!upstream) {
-    res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ error: { message: 'upstream gagal: ' + lastErr } }));
+    const kode = lastErr.indexOf('402') === 0 ? 409 : 502;
+    res.writeHead(kode, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ error: { message: 'semua kandidat akun gagal (' + lastErr + ')', code: lastErr }, statusInfo: { code: 0, httpCode: 0, message: 'ok' } }));
   }
 
   const out = pickHeaders(upstream);
