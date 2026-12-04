@@ -37,6 +37,17 @@ const SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
 const AGENT_QUERY = '?client=desktop&device_platform=web&biz_id=3&app_id=3001&version_code=22201'
   + '&timezone_offset=28800&is_desktop=1&desktop_version=3.1.19&sys_language=en&lang=en';
 
+// ---------- model LLM ----------
+// ID model M4 diverifikasi dari upstream (bukti: logs/probe-m4-models.mjs,
+// logs/probe-m4-live.mjs):
+//   GET /mavis/api/v1/models?region=en&buildEnv=prod -> providers[0].config.models['MiniMax-M4']
+//   GET /minimax-cloud/api/v1/config?client=web       -> models[0].model_id = 'MiniMax-M4'
+// CATATAN BIAYA: M4 dibayar dari kuota M-Plan (weekly limit), BUKAN credit type2 pool.
+// Akun pool biasa membalas 402 insufficient_balance untuk M4 (lihat logs/scan-m4-accounts.mjs).
+const M4_MODEL = 'MiniMax-M4';
+const DEFAULT_MODEL = 'MiniMax-M3.1-Flash';
+const MODEL_LIST = ['MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3'];
+
 const imp = (rel) => import(pathToFileURL(path.join(DIST, rel)).href);
 const poolMod = await imp(path.join('lib', 'local-api', 'pool.mjs'));
 const authMod = await imp(path.join('lib', 'local-api', 'auth.mjs'));
@@ -283,6 +294,12 @@ const ACCOUNTS_FILE = process.env.MM_ROTATE_ACCOUNTS ||
 let accountList = null;
 function poolAccountList() {
   if (accountList) return accountList;
+  // Priority: rotation set bersama (snapshot identik di laptop & Northflank) ->
+  // device yang sama selalu dapat akun yang sama di kedua instance.
+  try {
+    const set = JSON.parse(fs.readFileSync(path.join(DIR, 'app-rotation-set.json'), 'utf8'));
+    if (Array.isArray(set) && set.length) { accountList = set.slice(); return accountList; }
+  } catch (e) {}
   try {
     const raw = fs.readFileSync(ACCOUNTS_FILE, 'utf8');
     accountList = raw.split(/\r?\n/).map((l) => l.trim())
@@ -501,6 +518,212 @@ async function cloudPost(token, p, body) {
   return { status: res.status, res, text };
 }
 
+// ---------- JALUR M4: model dikunci ke MiniMax-M4 ----------
+// M4 memakai kuota M-Plan (weekly limit) yang tidak ada di credit type2 pool.
+// Kandidat akun M4: env pin > akun terverifikasi (state) > pool ranking.
+const M4_ACCOUNTS_FILE = path.join(DIR, 'm4-accounts.json');
+let m4AccountsCache = null;
+function readM4Accounts() {
+  if (m4AccountsCache) return m4AccountsCache;
+  try {
+    const j = JSON.parse(fs.readFileSync(M4_ACCOUNTS_FILE, 'utf8'));
+    m4AccountsCache = (j && Array.isArray(j.accounts)) ? j.accounts.filter((e) => e && String(e).includes('@')) : [];
+  } catch (e) { m4AccountsCache = []; }
+  return m4AccountsCache;
+}
+function saveM4Accounts(list) {
+  m4AccountsCache = list;
+  try { fs.writeFileSync(M4_ACCOUNTS_FILE, JSON.stringify({ accounts: list, at: Date.now() }, null, 2), 'utf8'); } catch (e) {}
+}
+function markM4Account(email) {
+  if (!email) return;
+  const list = readM4Accounts();
+  if (list[0] === email) return;
+  saveM4Accounts([email, ...list.filter((e) => e !== email)].slice(0, 10));
+  log('akun M4 terverifikasi: ' + mask(email));
+}
+async function m4Candidates() {
+  const lim = Number(process.env.POOL_RELAY_M4_CANDIDATES || 6);
+  const out = [];
+  const seen = new Set();
+  const push = (cred) => {
+    if (!cred || !cred.email || seen.has(cred.email) || out.length >= lim) return;
+    seen.add(cred.email); out.push(cred);
+  };
+  // 1) pin eksplisit (env) - boleh akun M-Plan di luar pool
+  const pin = String(process.env.POOL_RELAY_M4_ACCOUNT || '').trim();
+  if (pin) {
+    const c = await credForEmail(pin);
+    if (c) push(c); else log('WARN akun M4 pin ' + mask(pin) + ' tidak punya token valid');
+  }
+  // 2) akun yang pernah berhasil (state m4-accounts.json)
+  for (const e of readM4Accounts()) { if (out.length >= lim) break; const t = tokenOf(e); if (t) push(t); }
+  // 3) pool ranking (kredit terbesar) sebagai cadangan
+  for (const a of (poolMod.readPoolRanking(DIR) || [])) { if (out.length >= lim) break; const t = tokenOf(a.email); if (t) push(t); }
+  return out;
+}
+// POST upstream M4 dengan rotasi akun: 401/402/403 -> coba akun berikutnya.
+// Body error upstream diteruskan ke klien supaya alasan (mis. 402) terlihat.
+async function m4Upstream(path, upstreamBody, candidates) {
+  const text = JSON.stringify(upstreamBody);
+  let last = null;
+  for (const cred of candidates) {
+    const headers = Object.assign({
+      Authorization: 'Bearer ' + cred.token,
+      'content-type': 'application/json',
+      accept: upstreamBody.stream ? 'text/event-stream' : 'application/json',
+      'anthropic-version': '2023-06-01',
+    }, signHeaders(path, text));
+    let res;
+    try { res = await fetch('https://agent.minimax.io' + path, { method: 'POST', headers, body: text }); }
+    catch (e) { log('M4 upstream gagal: ' + ((e && e.message) || e)); continue; }
+    if ([401, 402, 403].includes(res.status)) {
+      const t = await res.text();
+      last = { status: res.status, res: null, text: t, account: cred.email };
+      log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
+      continue;
+    }
+    markM4Account(cred.email);
+    return { status: res.status, res, text: '', account: cred.email };
+  }
+  return last || { status: 502, res: null, text: '', account: null };
+}
+
+// ---------- handler LLM: Anthropic-compatible & OpenAI-compatible ----------
+// opts: { forceModel: string, m4: bool } - forceModel menimpa model dari body klien.
+async function handleAnthropic(req, res, opts) {
+  const o = opts || {};
+  const raw = await bodyOf(req);
+  let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
+  const model = o.forceModel ? o.forceModel : (body.model || DEFAULT_MODEL);
+  const upstreamBody = {
+    model,
+    max_tokens: body.max_tokens || 1024,
+    messages: body.messages || [],
+    stream: body.stream === true,
+    ...(body.system ? { system: body.system } : {}),
+    ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+  };
+  const upath = '/mavis/api/v1/llm/v1/messages';
+  let upstream = null;
+  if (o.m4) {
+    const r = await m4Upstream(upath, upstreamBody, await m4Candidates());
+    if (!r.res) {
+      const t = r.text || JSON.stringify({ error: { type: 'insufficient_balance_error', message: 'tidak ada akun pool dengan kuota M4 (butuh M-Plan)' } });
+      cors(res);
+      res.writeHead(r.status || 502, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(t);
+    }
+    upstream = r.res;
+  } else {
+    const pool = await poolCred();
+    const text = JSON.stringify(upstreamBody);
+    const headers = Object.assign({
+      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
+      accept: body.stream ? 'text/event-stream' : 'application/json',
+      'anthropic-version': '2023-06-01',
+    }, signHeaders(upath, text));
+    upstream = await fetch('https://agent.minimax.io' + upath, { method: 'POST', headers, body: text });
+  }
+  if (!body.stream) {
+    cors(res);
+    res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(await upstream.text());
+  }
+  await sseStart(res);
+  const reader = upstream.body.getReader(); const dec = new TextDecoder();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    res.write(dec.decode(value, { stream: true }));
+  }
+  res.write('data: [DONE]\n\n');
+  return res.end();
+}
+
+async function handleOpenAI(req, res, opts) {
+  const o = opts || {};
+  const raw = await bodyOf(req);
+  let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
+  const msgs = (body.messages || []).map((m) => ({ role: m.role, content: m.content }));
+  const model = o.forceModel ? o.forceModel : (body.model || DEFAULT_MODEL);
+  const upstreamBody = {
+    model,
+    max_tokens: body.max_tokens || 1024,
+    messages: msgs,
+    stream: body.stream === true,
+  };
+  const upath = '/mavis/api/v1/llm/v1/messages';
+  let upstream = null;
+  if (o.m4) {
+    const r = await m4Upstream(upath, upstreamBody, await m4Candidates());
+    if (!r.res) {
+      const t = r.text || JSON.stringify({ error: { type: 'insufficient_balance_error', message: 'tidak ada akun pool dengan kuota M4 (butuh M-Plan)' } });
+      cors(res);
+      res.writeHead(r.status || 502, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(t);
+    }
+    upstream = r.res;
+  } else {
+    const pool = await poolCred();
+    const text = JSON.stringify(upstreamBody);
+    const headers = Object.assign({
+      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
+      accept: body.stream ? 'text/event-stream' : 'application/json',
+    }, signHeaders(upath, text));
+    upstream = await fetch('https://agent.minimax.io' + upath, { method: 'POST', headers, body: text });
+  }
+  if (!body.stream) {
+    const raw2 = await upstream.text();
+    let aj = null; try { aj = JSON.parse(raw2); } catch (e) {}
+    let textOut = '';
+    if (aj) {
+      if (Array.isArray(aj.content)) textOut = aj.content.map((c) => c.text || '').join('');
+      else if (typeof aj.content === 'string') textOut = aj.content;
+      else if (aj.choices && aj.choices[0]) textOut = (aj.choices[0].message || {}).content || '';
+    }
+    const usage = (aj && aj.usage) || {};
+    const openaiShape = {
+      id: 'chatcmpl-' + Date.now(),
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, message: { role: 'assistant', content: textOut }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: Number(usage.input_tokens || 0),
+        completion_tokens: Number(usage.output_tokens || 0),
+        total_tokens: Number(usage.total_tokens || 0),
+      },
+    };
+    cors(res);
+    res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify(openaiShape));
+  }
+  await sseStart(res);
+  const reader = upstream.body.getReader(); const dec = new TextDecoder(); let buf = ''; let id = 'chatcmpl-' + Date.now();
+  const created = Math.floor(Date.now() / 1000);
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const parts = buf.split('\n\n'); buf = parts.pop();
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line.startsWith('data:')) continue;
+      const raw2 = line.slice(5).trim();
+      if (raw2 === '[DONE]') continue;
+      let j = null; try { j = JSON.parse(raw2); } catch (e) { continue; }
+      const d = j.delta || {};
+      const textOut = d.text || (j.content_block && j.content_block.text) || '';
+      if (!textOut) continue;
+      sseSend(res, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: textOut }, finish_reason: null }] });
+    }
+  }
+  sseSend(res, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+  res.write('data: [DONE]\n\n');
+  return res.end();
+}
+
 // ================= ROUTES =================
 async function handle(req, res) {
   const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
@@ -559,113 +782,31 @@ async function handle(req, res) {
   // ---- model list (LLM endpoint) ----
   if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
     const now = Math.floor(Date.now() / 1000);
-    const models = ['MiniMax-M3.1-Flash', 'MiniMax-M3'];
-    return json(res, 200, { object: 'list', data: models.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })) });
+    return json(res, 200, { object: 'list', data: MODEL_LIST.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })) });
+  }
+
+  // ---- model list khusus jalur M4 (model yang dipaksakan) ----
+  if (p === '/m4/models' && req.method === 'GET') {
+    const now = Math.floor(Date.now() / 1000);
+    return json(res, 200, {
+      object: 'list',
+      default_model: M4_MODEL,
+      forced_model: M4_MODEL,
+      note: 'Rute /m4/* memaksa model=' + M4_MODEL + '. M4 memakai kuota M-Plan (weekly limit), bukan credit type2 pool.',
+      m4_accounts_verified: readM4Accounts().length,
+      data: MODEL_LIST.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })),
+    });
   }
 
   // ---- Anthropic-compatible (LLM endpoint, streaming) ----
-  if (p === '/v1/messages' && req.method === 'POST') {
-    const raw = await bodyOf(req);
-    let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
-    const pool = await poolCred();
-    const upstreamBody = {
-      model: body.model || 'MiniMax-M3.1-Flash',
-      max_tokens: body.max_tokens || 1024,
-      messages: body.messages || [],
-      stream: body.stream === true,
-      ...(body.system ? { system: body.system } : {}),
-      ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
-    };
-    const text = JSON.stringify(upstreamBody);
-    const headers = Object.assign({
-      Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
-      accept: body.stream ? 'text/event-stream' : 'application/json',
-      'anthropic-version': '2023-06-01',
-    }, signHeaders('/mavis/api/v1/llm/v1/messages', text));
-    const upstream = await fetch('https://agent.minimax.io/mavis/api/v1/llm/v1/messages', { method: 'POST', headers, body: text });
-    if (!body.stream) {
-      cors(res);
-      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
-      return res.end(await upstream.text());
-    }
-    await sseStart(res);
-    const reader = upstream.body.getReader(); const dec = new TextDecoder();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      res.write(dec.decode(value, { stream: true }));
-    }
-    res.write('data: [DONE]\n\n');
-    return res.end();
-  }
+  if (p === '/v1/messages' && req.method === 'POST') return handleAnthropic(req, res, {});
+  // ---- jalur M4: model dari klien DITIMPA jadi MiniMax-M4 ----
+  if (p === '/m4/messages' && req.method === 'POST') return handleAnthropic(req, res, { m4: true, forceModel: M4_MODEL });
 
   // ---- OpenAI-compatible shim ----
-  if (p === '/v1/chat/completions' && req.method === 'POST') {
-    const raw = await bodyOf(req);
-    let body; try { body = JSON.parse(raw); } catch (e) { return json(res, 400, { error: { message: 'body bukan JSON' } }); }
-    const msgs = (body.messages || []).map((m) => ({ role: m.role, content: m.content }));
-    const upstreamBody = {
-      model: body.model || 'MiniMax-M3.1-Flash',
-      max_tokens: body.max_tokens || 1024,
-      messages: msgs,
-      stream: body.stream === true,
-    };
-    const text = JSON.stringify(upstreamBody);
-    const headers = Object.assign({
-      Authorization: 'Bearer ' + (await poolCred()).token, 'content-type': 'application/json',
-      accept: body.stream ? 'text/event-stream' : 'application/json',
-    }, signHeaders('/mavis/api/v1/llm/v1/messages', text));
-    const upstream = await fetch('https://agent.minimax.io/mavis/api/v1/llm/v1/messages', { method: 'POST', headers, body: text });
-    if (!body.stream) {
-      const raw2 = await upstream.text();
-      let aj = null; try { aj = JSON.parse(raw2); } catch (e) {}
-      let textOut = '';
-      if (aj) {
-        if (Array.isArray(aj.content)) textOut = aj.content.map((c) => c.text || '').join('');
-        else if (typeof aj.content === 'string') textOut = aj.content;
-        else if (aj.choices && aj.choices[0]) textOut = (aj.choices[0].message || {}).content || '';
-      }
-      const usage = (aj && aj.usage) || {};
-      const openaiShape = {
-        id: 'chatcmpl-' + Date.now(),
-        object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
-        model: body.model || 'MiniMax-M3.1-Flash',
-        choices: [{ index: 0, message: { role: 'assistant', content: textOut }, finish_reason: 'stop' }],
-        usage: {
-          prompt_tokens: Number(usage.input_tokens || 0),
-          completion_tokens: Number(usage.output_tokens || 0),
-          total_tokens: Number(usage.total_tokens || 0),
-        },
-      };
-      cors(res);
-      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(openaiShape));
-    }
-    await sseStart(res);
-    const reader = upstream.body.getReader(); const dec = new TextDecoder(); let buf = ''; let id = 'chatcmpl-' + Date.now();
-    const created = Math.floor(Date.now() / 1000);
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const parts = buf.split('\n\n'); buf = parts.pop();
-      for (const part of parts) {
-        const line = part.trim();
-        if (!line.startsWith('data:')) continue;
-        const raw2 = line.slice(5).trim();
-        if (raw2 === '[DONE]') continue;
-        let j = null; try { j = JSON.parse(raw2); } catch (e) { continue; }
-        const d = j.delta || {};
-        const textOut = d.text || (j.content_block && j.content_block.text) || '';
-        if (!textOut) continue;
-        sseSend(res, { id, object: 'chat.completion.chunk', created, model: body.model || 'MiniMax-M3.1-Flash', choices: [{ index: 0, delta: { content: textOut }, finish_reason: null }] });
-      }
-    }
-    sseSend(res, { id, object: 'chat.completion.chunk', created, model: body.model || 'MiniMax-M3.1-Flash', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
-    res.write('data: [DONE]\n\n');
-    return res.end();
-  }
+  if (p === '/v1/chat/completions' && req.method === 'POST') return handleOpenAI(req, res, {});
+  // ---- jalur M4 (OpenAI-compatible): model dari klien DITIMPA jadi MiniMax-M4 ----
+  if (p === '/m4/chat/completions' && req.method === 'POST') return handleOpenAI(req, res, { m4: true, forceModel: M4_MODEL });
 
   // ---- AGENT CLOUD (Mavis) ----
   if (p === '/api/agent/agent' && req.method === 'GET') {
