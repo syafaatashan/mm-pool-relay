@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createActivator } from './m4-activator.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
@@ -629,6 +630,12 @@ async function cloudPost(token, p, body) {
 // M4 memakai kuota M-Plan (weekly limit) yang tidak ada di credit type2 pool.
 // Kandidat akun M4: env pin > akun terverifikasi (state) > pool ranking.
 const M4_ACCOUNTS_FILE = path.join(DIR, 'm4-accounts.json');
+// Aktivator M-Plan sisi server: verifikasi kuota + refresh token + pin otomatis.
+const activator = createActivator({
+  dir: DIR, log, mask,
+  readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
+  writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
+});
 let m4AccountsCache = null;
 function readM4Accounts() {
   if (m4AccountsCache) return m4AccountsCache;
@@ -657,6 +664,9 @@ async function m4Candidates() {
     if (!cred || !cred.email || seen.has(cred.email) || out.length >= lim) return;
     seen.add(cred.email); out.push(cred);
   };
+  // 0) AKUN TERVERIFIKASI M-PLAN (aktivator: kuota dicek, token di-refresh otomatis)
+  const pinned = await activator.ensureFresh();
+  if (pinned) push({ email: pinned.email, token: pinned.token });
   // 1) pin eksplisit (env) - boleh akun M-Plan di luar pool
   const pin = String(process.env.POOL_RELAY_M4_ACCOUNT || '').trim();
   if (pin) {
@@ -719,6 +729,8 @@ async function m4Upstream(path, upstreamBody, candidates) {
       const t = await res.text();
       last = betterError(last, { status: res.status, res: null, text: t, account: cred.email });
       if (res.status === 401) markBadAccount(cred.email);
+      // 402 / 50110 = kuota M-Plan akun ini habis -> lepas dari daftar, coba akun lain.
+      if (res.status === 402 || t.indexOf('50110') !== -1) activator.markExhausted(cred.email);
       log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;
     }
@@ -968,6 +980,29 @@ async function handle(req, res) {
   }
 
   // ---- model list khusus jalur M4 (model yang dipaksakan) ----
+  // ---- verifikasi manual M-Plan (server sendiri) ----
+  if (p === '/m4/verify' && req.method === 'POST') {
+    const rank = (poolMod.readPoolRanking(DIR) || []).map((a) => a.email).filter(Boolean);
+    const st = activator.readState();
+    const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
+    const r = await activator.verify(cands);
+    return json(res, 200, { verified: r.accounts.length, accounts: r.accounts, pinned: r.pinned ? { email: r.pinned.email, quota: r.pinned.quota } : null });
+  }
+
+  // ---- status aktivasi M-Plan (server sendiri) ----
+  if (p === '/m4/status' && req.method === 'GET') {
+    const st = activator.status();
+    return json(res, 200, {
+      activated: st.activated,
+      pinned: st.pinned ? { email: st.pinned.email, quota: st.pinned.quota, checkedAt: st.pinned.checkedAt } : null,
+      accountsWithMPlan: st.accountsWithMPlan,
+      accounts: st.accounts,
+      updatedAt: st.updatedAt,
+      lastVerifyAt: st.lastVerifyAt,
+      note: 'Aktivasi M-Plan sisi server: cek kuota coding_plan/remains, refresh OAuth token otomatis, pin akun terbaik, rotasi saat kuota habis.',
+    });
+  }
+
   if (p === '/m4/models' && req.method === 'GET') {
     const now = Math.floor(Date.now() / 1000);
     return json(res, 200, {
@@ -1170,6 +1205,21 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, HOST, () => {
   log('pool-relay listen di http://' + HOST + ':' + PORT);
+  // Aktivator M-Plan: tiap interval verifikasi kuota + refresh token + pin otomatis.
+  const tickMs = Number(process.env.POOL_RELAY_M4_TICK_MS || 15 * 60 * 1000);
+  if (tickMs > 0) {
+    setInterval(() => {
+      (async () => {
+        try {
+          const rank = (poolMod.readPoolRanking(DIR) || []).map((a) => a.email).filter(Boolean);
+          const st = activator.readState();
+          const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
+          await activator.verify(cands);
+        } catch (e) { log('aktivator M-Plan error: ' + ((e && e.message) || e)); }
+      })();
+    }, tickMs);
+    log('aktivator M-Plan aktif (tick ' + Math.round(tickMs / 60000) + ' menit)');
+  }
   log('api key pool: ' + (API_KEY ? 'terpasang (wajib untuk semua endpoint)' : 'TIDAK ADA - FAIL-CLOSED: semua endpoint selain /health akan menolak (401). Perbaiki file api-key.txt atau set POOL_RELAY_API_KEY.'));
   log('upstream: https://agent.minimax.io (server MiniMax asli)');
   log('app asli   : / (proxy ke agent.minimax.io)   chat ringkas: /chat');
