@@ -735,6 +735,25 @@ async function m4Seed() {
   if (m4SeedCache && Date.now() - m4SeedCache.at < 60000) return m4SeedCache.data;
   let data = null;
   try { data = JSON.parse(fs.readFileSync(M4_SEED_FILE, 'utf8')); } catch (e) {}
+  // Token OAuth berumur 12 jam -> refresh otomatis lewat account.minimax.io.
+  if (data && data.refreshToken && Number(data.expiresAtMs || 0) - 120000 < Date.now()) {
+    try {
+      const form = new URLSearchParams({
+        client_id: 'mcode-public', grant_type: 'refresh_token',
+        refresh_token: data.refreshToken, scope: 'agent.default', audience: 'agent-backend',
+      }).toString();
+      const r = await fetch('https://account.minimax.io/oauth2/token', {
+        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'MiniMax Code/3.1.77' }, body: form,
+      });
+      const j = await r.json().catch(() => null);
+      if (j && j.access_token) {
+        data.accessToken = j.access_token;
+        data.refreshToken = j.refresh_token || data.refreshToken;
+        data.expiresAtMs = Date.now() + Number(j.expires_in || 43200) * 1000;
+        try { fs.writeFileSync(M4_SEED_FILE, JSON.stringify(data, null, 2), 'utf8'); log('M4 seed token di-refresh'); } catch (e) {}
+      }
+    } catch (e) {}
+  }
   m4SeedCache = { data, at: Date.now() };
   return data;
 }
@@ -1134,7 +1153,7 @@ async function handle(req, res) {
         gid = String((j && j.op_group_id) || '');
       } catch (e) {}
     }
-    const seed = { email: email || 'seed@m4', accessToken: token, gid, at: Date.now() };
+    const seed = { email: email || 'seed@m4', accessToken: token, refreshToken: String((b && b.refreshToken) || ''), expiresAtMs: Number((b && b.expiresAtMs) || 0), gid, at: Date.now() };
     try { fs.writeFileSync(M4_SEED_FILE, JSON.stringify(seed, null, 2), 'utf8'); m4SeedCache = null; } catch (e) {}
     log('M4 seed diset: ' + mask(seed.email) + ' gid=' + (gid ? 'ok' : 'kosong'));
     return json(res, 200, { ok: true, email: mask(seed.email), gid: !!gid, hint: 'verifikasi dengan /m4/status' });
