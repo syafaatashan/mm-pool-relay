@@ -20,6 +20,7 @@ ENV NODE_ENV=production \
     POOL_RELAY_HOST=0.0.0.0 \
     POOL_RELAY_ROTATE=1 \
     POOL_RELAY_PUBLIC_URL=https://relay.ashan.my.id \
+    POOL_RELAY_OPEN=1 \
     TUNNEL_ID=fc8b5406-f494-4ec9-baf8-416d3009c940 \
     PUBLIC_HOST=relay.ashan.my.id \
     CLOUDFLARED_BIN=/usr/local/bin/cloudflared

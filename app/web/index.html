@@ -89,6 +89,7 @@
 </footer>
 <script>
 const QS = new URLSearchParams(location.search);
+const OPEN = (typeof __OPEN_MODE__ !== 'undefined') ? __OPEN_MODE__ : false;
 let KEY = QS.get('key') || localStorage.getItem('mm_pool_key') || '';
 if (KEY) localStorage.setItem('mm_pool_key', KEY);
 if (QS.get('key')) { try { history.replaceState({}, '', location.pathname); } catch (e) {} }
@@ -168,8 +169,8 @@ async function health() {
     const r = await fetch('/health');
     const j = await r.json();
     dot.className = 'dot ' + (j.ok ? 'ok' : 'err');
-    acct.textContent = 'pool ' + (j.poolAccounts || 0) + ' akun';
-    hint.textContent = 'kredit total ' + Math.round((j.poolTotalCredit || 0) / 1000) + 'k';
+    acct.textContent = j.poolAccounts ? ('pool ' + j.poolAccounts + ' akun') : (j.openMode ? 'mode terbuka' : 'pool 0 akun');
+    hint.textContent = j.poolTotalCredit ? ('kredit total ' + Math.round((j.poolTotalCredit || 0) / 1000) + 'k') : (j.openMode ? 'tanpa API key' : '');
   } catch (e) { dot.className = 'dot err'; }
 }
 
@@ -276,7 +277,8 @@ if (!sessions.length) newSession(); else { current = sessions[0].id; renderSessi
 health(); setInterval(health, 30000);
 const keybar = $('#keybar'), keyInput = $('#keyInput');
 function refreshKeyUI() {
-  const has = !!KEY;
+  // Mode terbuka: API key tidak dibutuhkan -> bilah key disembunyikan.
+  const has = !!KEY || OPEN;
   keybar.hidden = has;
   if (!has) { hint.textContent = 'API key belum ada'; keyInput.focus(); }
 }

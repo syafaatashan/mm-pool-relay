@@ -63,6 +63,13 @@ const appProxy = await import(pathToFileURL(path.join(HERE, 'app-proxy.mjs')).hr
 // Override env dipakai untuk instance uji (mis. devtest) tanpa menyentuh key asli.
 const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
 
+// ---------- MODE TERBUKA (POOL_RELAY_OPEN=1) ----------
+// Diminta owner: relay boleh diakses TANPA API key pool - semua endpoint
+// (LLM, agent, app shell, jalur M4) terbuka untuk publik.
+// Rate limit per-IP, anti-CSRF (Origin), dan header keamanan tetap aktif.
+// Set POOL_RELAY_OPEN=0 untuk mengembalikan gate API key.
+const OPEN_MODE = String(process.env.POOL_RELAY_OPEN || '0') === '1';
+
 // ---------- Sesi browser (cookie httpOnly) ----------
 // Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
 // kredensial. Supaya tidak jadi OPEN PROXY, shell hanya dilepas kalau pengunjung
@@ -580,12 +587,20 @@ async function bodyOf(req) {
   for await (const c of req) chunks.push(c);
   return Buffer.concat(chunks).toString('utf8');
 }
-function authorized(req, url) {
-  // FAIL-CLOSED: kalau API key tidak terpasang, TOLAK semua (jangan jadi open proxy).
-  // Dulu: 'if (!API_KEY) return true' -> relay jadi open proxy begitu api-key.txt hilang.
+// True kalau request benar-benar membawa API key pool / cookie sesi valid.
+// Dipakai untuk stadium 'terotorisasi' (mis. detail /health) - TIDAK untuk gate.
+function hasKey(req, url) {
   if (!API_KEY) return false;
   if (authMod.isAuthorized(req, API_KEY, url)) return true;
   return validSession(sessionFromReq(req));
+}
+function authorized(req, url) {
+  // MODE TERBUKA: lewati gate API key (diminta owner). Rate limit + anti-CSRF tetap jalan.
+  if (OPEN_MODE) return true;
+  // FAIL-CLOSED: kalau API key tidak terpasang, TOLAK semua (jangan jadi open proxy).
+  // Dulu: 'if (!API_KEY) return true' -> relay jadi open proxy begitu api-key.txt hilang.
+  if (!API_KEY) return false;
+  return hasKey(req, url);
 }
 async function sseStart(res) {
   cors(res);
@@ -936,14 +951,14 @@ async function handle(req, res) {
 
   if (p === '/health') {
     // Minimal untuk publik; detail pool hanya bila terotorisasi.
-    if (!authorized(req, url)) {
-      return json(res, 200, { ok: true, service: 'pool-relay' });
+    if (!hasKey(req, url)) {
+      return json(res, 200, { ok: true, service: 'pool-relay', openMode: OPEN_MODE });
     }
     const rank = poolMod.readPoolRanking(DIR);
     const exhausted = poolMod.readPoolExhausted(DIR);
     return json(res, 200, {
       ok: true, service: 'pool-relay', upstream: 'https://agent.minimax.io',
-      apiKeyConfigured: !!API_KEY, poolAccounts: rank.length,
+      apiKeyConfigured: !!API_KEY, openMode: OPEN_MODE, poolAccounts: rank.length,
       poolExhausted: Object.keys(exhausted || {}).length,
       poolTotalCredit: Math.round(rank.reduce((a, b) => a + Number(b.credit || 0), 0)),
     });
@@ -952,7 +967,8 @@ async function handle(req, res) {
   // UI chat ringkas kita -> /chat (shell publik). Root '/' dipakai app ASLI.
   if (p === '/chat' || p === '/chat/' || p === '/index.html') {
     cors(res);
-    const html = fs.readFileSync(path.join(HERE, 'web', 'index.html'), 'utf8');
+    const html = fs.readFileSync(path.join(HERE, 'web', 'index.html'), 'utf8')
+      .replace(/__OPEN_MODE__/g, OPEN_MODE ? 'true' : 'false');
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
@@ -1238,7 +1254,10 @@ server.listen(PORT, HOST, () => {
     }, tickMs);
     log('aktivator M-Plan aktif (tick ' + Math.round(tickMs / 60000) + ' menit)');
   }
-  log('api key pool: ' + (API_KEY ? 'terpasang (wajib untuk semua endpoint)' : 'TIDAK ADA - FAIL-CLOSED: semua endpoint selain /health akan menolak (401). Perbaiki file api-key.txt atau set POOL_RELAY_API_KEY.'));
+  log('mode akses: ' + (OPEN_MODE
+    ? 'TERBUKA - semua endpoint terbuka tanpa API key pool (POOL_RELAY_OPEN=1). Rate limit per-IP + anti-CSRF tetap aktif.'
+    : 'TERTUTUP - API key pool wajib (kecuali /health, /chat, /favicon.ico).'));
+  log('api key pool: ' + (API_KEY ? 'terpasang' : 'TIDAK ADA - FAIL-CLOSED (semua endpoint selain /health akan menolak 401)'));
   log('upstream: https://agent.minimax.io (server MiniMax asli)');
   log('app asli   : / (proxy ke agent.minimax.io)   chat ringkas: /chat');
 });

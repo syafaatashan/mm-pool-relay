@@ -219,13 +219,30 @@ selalu dijawab `402 insufficient balance` - bukan `401` yang menyesatkan.
 default 4), karena sebagian akun pool belum punya daftar agent atau tokennya
 mati - sebelumnya percobaan pertama gagal langsung jadi `502`.
 
+## Mode akses terbuka (POOL_RELAY_OPEN)
+
+Env `POOL_RELAY_OPEN=1` membuat relay dapat diakses **tanpa API key pool**: seluruh endpoint
+(`/`, `/v1/*`, `/m4/*`, `/api/agent/*`, `/app-status`) terbuka untuk publik. Key yang
+dikirim tetap diterima (tidak错误), sehingga klien lama tidak rusak.
+
+- `POOL_RELAY_OPEN=1` - terbuka, tanpa key (default di Dockerfile & runtime env Northflank).
+- `POOL_RELAY_OPEN=0` atau env tidak di-set - gate key aktif seperti sebelumnya (fail-closed).
+
+Yang tetap aktif pada mode terbuka: rate limit 120 request/menit per IP, anti-CSRF `Origin`
+lintas-host (403), HSTS, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, dan
+cookie sesi tetap httpOnly+Secure. Yang berubah: hanya **syarat key**-nya.
+
+Verifikasi: `logs/test-open-mode.mjs` (skenario 1 default = 8/10 endpoint 401 fail-closed;
+skenario 2 `POOL_RELAY_OPEN=1` = 10/10 endpoint terbuka tanpa key, termasuk `/v1/messages`
+balas HTTP 200 dari upstream).
+
 ## Keamanan relay (audit 2026-12-04)
 
 Relay ini terekspos publik di `https://relay.ashan.my.id`, jadi auth boundary-nya diperketat:
 
 | Kontrol | Detail |
 |---|---|
-| Auth gate global | Hanya `/health` (respons minimal), `/chat`, `/favicon.ico` yang publik. Semua path lain wajib API key. |
+| Auth gate global | Hanya `/health` (respons minimal), `/chat`, `/favicon.ico` yang publik. Semua path lain wajib API key. **Saat `POOL_RELAY_OPEN=1` gate ini dilewati** (lihat bagian Mode akses terbuka). |
 | Cookie sesi | `mm_pool_sid` = HMAC-SHA256(API_KEY, exp), httpOnly + SameSite=Lax, TTL 7 hari. Diperoleh lewat `/?key=<key>` yang me-redirect ke `/` (key hilang dari URL). |
 | `/health` publik | Tidak lagi membocorkan `poolAccounts` / `poolTotalCredit`; detail hanya bila terotorisasi. |
 | Rate limit | 120 request/menit per IP (HTTP 429 + `Retry-After`). |
@@ -271,6 +288,7 @@ Rincian lengkap: `logs/JALUR-M4-AKTIVASI.md`.
 | `POOL_RELAY_PORT` | `20260` | port relay |
 | `POOL_RELAY_HOST` | `127.0.0.1` | bind address |
 | `POOL_RELAY_API_KEY` | dari `api-key.txt` | key klien relay |
+| `POOL_RELAY_OPEN` | `1` (Dockerfile) | `1` = akses tanpa API key pool; `0` = wajib key (fail-closed) |
 | `POOL_RELAY_MIN_CREDIT` | `20` | minimum kredit akun pool |
 | `POOL_RELAY_TURN_TIMEOUT_MS` | `150000` | batas total satu turn agent |
 | `POOL_RELAY_TURN_IDLE_MS` | `45000` | batas hening stream |
