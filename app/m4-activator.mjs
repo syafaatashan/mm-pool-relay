@@ -20,6 +20,7 @@ import crypto from 'node:crypto';
 
 const SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
 const ACCOUNT_BASE = 'https://account.minimax.io';
+const AGENT_ORIGIN = 'https://agent.minimax.io';
 const PLATFORM_ORIGIN = 'https://platform.minimax.io';
 const TOKEN_URL = ACCOUNT_BASE + '/oauth2/token';
 const CLIENT_ID = 'mcode-public';
@@ -62,10 +63,28 @@ export function createActivator(opts) {
     try { fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2), 'utf8'); } catch (e) {}
   }
 
-  async function quotaOf(token) {
+  // group_id milik akun (wajib utk endpoint platform). Tanpa ini -> 403.
+  async function groupOf(token) {
     try {
+      const r = await fetch(AGENT_ORIGIN + '/matrix/api/v1/commerce/get_membership_info', {
+        method: 'POST',
+        headers: Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.17' }, signHeaders('/matrix/api/v1/commerce/get_membership_info', '{}')),
+        body: '{}',
+      });
+      const t = await r.text();
+      let j = null; try { j = JSON.parse(t); } catch (e) {}
+      return String((j && j.op_group_id) || '');
+    } catch (e) { return ''; }
+  }
+  // PENTING: HARUS kirim Authorization. Tanpa ini upstream balas
+  // {"status_code":1004,"status_msg":"cookie is missing"} -> activator selalu
+  // menyimpulkan "tidak punya kuota" walau akunnya SUDAH punya M-Plan.
+  async function quotaOf(token, gid) {
+    try {
+      const h = Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.17' }, signHeaders(REMAINS_PATH, ''));
+      if (gid) h['X-Group-Id'] = gid;
       const r = await fetch(PLATFORM_ORIGIN + REMAINS_PATH, {
-        headers: Object.assign({ accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.17' }, signHeaders(REMAINS_PATH, '')),
+        headers: h,
         method: 'GET',
       });
       const t = await r.text();
@@ -172,7 +191,8 @@ export function createActivator(opts) {
     for (const email of list) {
       const tok = await freshToken(email);
       if (!tok) continue;
-      const q = await quotaOf(tok);
+      const gid = await groupOf(tok);
+      const q = await quotaOf(tok, gid);
       if (q.hasQuota) {
         found.push({ email, quota: q });
         const prev = fleet[email] || {};

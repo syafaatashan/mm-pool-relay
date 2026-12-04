@@ -726,6 +726,17 @@ function markM4Account(email) {
   saveM4Accounts([email, ...list.filter((e) => e !== email)].slice(0, 10));
   log('akun M4 terverifikasi: ' + mask(email));
 }
+// Akun SEED ber-M-Plan: satu akun berbayar (mis. Starter $10) dilayani ke
+// seluruh pool lewat relay. Token + group id disimpan di m4-seed.json (state dir).
+const M4_SEED_FILE = path.join(DIR, 'm4-seed.json');
+let m4SeedCache = null;
+async function m4Seed() {
+  if (m4SeedCache && Date.now() - m4SeedCache.at < 60000) return m4SeedCache.data;
+  let data = null;
+  try { data = JSON.parse(fs.readFileSync(M4_SEED_FILE, 'utf8')); } catch (e) {}
+  m4SeedCache = { data, at: Date.now() };
+  return data;
+}
 async function m4Candidates() {
   const lim = Number(process.env.POOL_RELAY_M4_CANDIDATES || 6);
   const out = [];
@@ -734,7 +745,13 @@ async function m4Candidates() {
     if (!cred || !cred.email || seen.has(cred.email) || out.length >= lim) return;
     seen.add(cred.email); out.push(cred);
   };
-  // 0) FLEET M-PLAN: dipilih berdasarkan sisa kuota (bukan round-robin),
+  // 0) SEED: satu akun ber-M-Plan (mis. Starter $10) dilayani ke seluruh pool.
+  const seed = await m4Seed();
+  if (seed && seed.accessToken) {
+    push({ email: String(seed.email || 'seed@m4'), token: seed.accessToken, gid: seed.gid || '' });
+    log('M4 seed dipakai: ' + mask(seed.email) + (seed.gid ? ' (gid ok)' : ' (tanpa gid)'));
+  }
+  // 0b) FLEET M-PLAN: dipilih berdasarkan sisa kuota (bukan round-robin),
   //    akun terkuras dikarantina, token di-refresh otomatis.
   const fleetPicks = await activator.pickCandidates([]);
   for (const c of fleetPicks) push(c);
@@ -793,6 +810,8 @@ async function m4Upstream(path, upstreamBody, candidates) {
       accept: upstreamBody.stream ? 'text/event-stream' : 'application/json',
       'anthropic-version': '2023-06-01',
     }, signHeaders(path, text));
+    // Seed M-Plan butuh X-Group-Id (tanpa itu platform -> 403 / "not belong to group").
+    if (cred.gid) headers['X-Group-Id'] = cred.gid;
     let res;
     try { res = await fetch(LLM_ORIGIN + path, { method: 'POST', headers, body: text }); }
     catch (e) { log('M4 upstream gagal: ' + ((e && e.message) || e)); continue; }
@@ -1092,6 +1111,34 @@ async function handle(req, res) {
     });
   }
 
+  // ---- seed M-Plan: daftarkan satu akun berbayar untuk melayani seluruh pool ----
+  if (p === '/m4/seed' && req.method === 'POST') {
+    const raw = await bodyOf(req);
+    let b = null; try { b = JSON.parse(raw); } catch (e) {}
+    const email = String((b && b.email) || '').trim();
+    const token = String((b && b.accessToken) || '').trim();
+    if (!token || token.length < 40) return json(res, 400, { error: { message: 'accessToken wajib (JWT web utuh)' } });
+    let gid = String((b && b.gid) || '').trim();
+    if (!gid) {
+      try {
+        const r = await fetch('https://agent.minimax.io/matrix/api/v1/commerce/get_membership_info', {
+          method: 'POST',
+          headers: Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.77' }, signHeaders('/matrix/api/v1/commerce/get_membership_info', '{}')),
+          body: '{}',
+        });
+        const j = await r.json().catch(() => null);
+        gid = String((j && j.op_group_id) || '');
+      } catch (e) {}
+    }
+    const seed = { email: email || 'seed@m4', accessToken: token, gid, at: Date.now() };
+    try { fs.writeFileSync(M4_SEED_FILE, JSON.stringify(seed, null, 2), 'utf8'); m4SeedCache = null; } catch (e) {}
+    log('M4 seed diset: ' + mask(seed.email) + ' gid=' + (gid ? 'ok' : 'kosong'));
+    return json(res, 200, { ok: true, email: mask(seed.email), gid: !!gid, hint: 'verifikasi dengan /m4/status' });
+  }
+  if (p === '/m4/seed' && req.method === 'GET') {
+    const s = await m4Seed();
+    return json(res, 200, { seeded: !!(s && s.accessToken), email: s ? mask(s.email) : null, gid: !!(s && s.gid) });
+  }
   if (p === '/m4/models' && req.method === 'GET') {
     const now = Math.floor(Date.now() / 1000);
     return json(res, 200, {
