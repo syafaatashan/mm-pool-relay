@@ -22,7 +22,18 @@ const DEFAULTS = {
     armFallback: true,
     enforceIntervalMs: 900000,
     skipWhenNoEntitlement: true,
-    entitlementTtlMs: 60000
+    entitlementTtlMs: 60000,
+    // FITUR OWNER: konversi type-2 -> type-1-equiv di luar jalur resmi MiniMax.
+    // ratio          : berapa type-2 = 1 unit type-1-equivalent
+    // perAccountCap  : batas alokasi per akun (rationing agar 1 paket type-1 tidak habis oleh 1 akun)
+    // prices         : harga M4 per juta token (harga resmi MiniMax) untuk akuntansi biaya
+    conversion: {
+      enabled: true,
+      ratio: 1.0,
+      perAccountCap: 5.0,
+      prices: { input: 0.80, output: 3.10, cacheRead: 0.05 },
+      strict: false
+    }
   },
   guards: {
     maxAttempts: 6,
