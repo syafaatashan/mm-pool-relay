@@ -122,25 +122,49 @@ function issueSession(res) {
 //               memuat puluhan chunk per halaman.
 // OPTIONS (preflight CORS) tidak dihitung sama sekali.
 const RATE = new Map();
-const RATE_API = Number(process.env.POOL_RELAY_RATE_API || 120);
-const RATE_STATIC = Number(process.env.POOL_RELAY_RATE_STATIC || 1200);
+const RATE_API = Number(process.env.POOL_RELAY_RATE_API || 120);      // POST/PUT/DELETE (pakai kuota) - ketat
+const RATE_POLL = Number(process.env.POOL_RELAY_RATE_POLL || 1500);   // GET API app (polling) - longgar
+const RATE_STATIC = Number(process.env.POOL_RELAY_RATE_STATIC || 3000); // aset statis - longgar
 const UPSTREAM_RE = /^(\/v1\/|\/m4\/|\/api\/agent\/|\/minimax-cloud\/|\/mavis\/|\/matrix\/|\/v1\/api\/)/;
+// IP klien ASAP. WAJIB: semua request lewat named tunnel punya remoteAddress yang
+// SAMA (loopback/edge Cloudflare) -> kalau di-key pakai socket, semua pengguna
+//MUAT 1 BUCKET dan app shell yang polling ~110 req/menit bikin 429 -> React crash.
+function clientIp(req) {
+  const h = (req && req.headers) || {};
+  const cf = h['cf-connecting-ip'];
+  if (cf) return String(cf);
+  const xff = h['x-forwarded-for'];
+  if (xff) return String(String(xff).split(',')[0]).trim();
+  const real = h['x-real-ip'];
+  if (real) return String(real);
+  return String((req.socket && req.socket.remoteAddress) || 'unknown');
+}
+// Path yang BENAR-BENAR memakai kuota (LLM/turn) -> bucket ketat.
+const QUOTA_RE = /^(\/v1\/messages$|\/v1\/chat\/completions$|\/m4\/messages$|\/m4\/chat\/completions$|\/api\/agent\/turn$|\/api\/agent\/session$)/;
 function rateBucket(req, p) {
   const m = String(req.method || 'GET').toUpperCase();
   if (m === 'OPTIONS') return null;
-  if (m !== 'GET' && m !== 'HEAD') return 'api';
-  return UPSTREAM_RE.test(p) ? 'api' : 'static';
+  // Hanya pemanggil kuota yang masuk bucket ketat.
+  if (QUOTA_RE.test(p)) return 'api';
+  // Sisanya (GET/POST app-surface: renewal, config, agent/get, notifications, ...)
+  // = polling app -> bucket longgar. App shell request ~110/menit saat start;
+  // kalau ikut bucket ketat -> 429 -> app render objek error -> React crash.
+  return UPSTREAM_RE.test(p) ? 'poll' : 'static';
 }
 function rateLimited(req, p) {
   const bucket = rateBucket(req, p);
   if (!bucket) return false;
-  const ip = String((req.socket && req.socket.remoteAddress) || 'unknown');
+  const ip = clientIp(req);
   const now = Date.now();
   let rec = RATE.get(ip);
-  if (!rec || now > rec.reset) { rec = { api: 0, static: 0, reset: now + 60000 }; RATE.set(ip, rec); }
+  if (!rec || now > rec.reset) { rec = { api: 0, poll: 0, static: 0, reset: now + 60000 }; RATE.set(ip, rec); }
   rec[bucket]++;
-  const lim = bucket === 'api' ? RATE_API : RATE_STATIC;
-  return rec[bucket] > lim;
+  const lim = bucket === 'api' ? RATE_API : (bucket === 'poll' ? RATE_POLL : RATE_STATIC);
+  if (rec[bucket] > lim) {
+    log('429 rate limit ip=' + ip + ' bucket=' + bucket + ' ' + rec[bucket] + '/' + lim + ' ' + p);
+    return true;
+  }
+  return false;
 }
 const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
 const log = (m) => console.log(new Date().toISOString() + ' [pool-relay] ' + m);
@@ -582,6 +606,19 @@ function json(res, code, obj) {
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(obj));
 }
+// Bentuk error untuk path APP-SURFACE (/minimax-cloud/*, /matrix/*, /v1/api/*, /mavis/*).
+// App shell agent.minimax.io merender field `error` sebagai CHILD React: kalau `error`
+// berupa OBJEK {type,message} -> "Minified React error #31" dan seluruh halaman crash.
+// Jadi untuk path app-surface `error` harus STRING + base_resp (bentuk upstream MiniMax).
+// Path API klien (/v1/messages, /v1/chat/completions, /m4/*, /api/agent/*) tetap pakai
+// bentuk Anthropic {error:{type,message}}.
+const APP_SURFACE_RE = /^(\/minimax-cloud\/|\/matrix\/|\/v1\/api\/|\/mavis\/)/;
+function errBody(p, type, message) {
+  if (APP_SURFACE_RE.test(p)) {
+    return { error: String(message), base_resp: { status_code: 0, status_msg: String(message) } };
+  }
+  return { error: { type: type, message: String(message) } };
+}
 async function bodyOf(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -930,7 +967,7 @@ async function handle(req, res) {
         res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
         return res.end(html);
       }
-      return json(res, 401, { error: { type: 'authentication_error', message: 'API key pool wajib (x-api-key / Authorization: Bearer / ?key=)' } });
+      return json(res, 401, errBody(p, 'authentication_error', 'API key pool wajib (x-api-key / Authorization: Bearer / ?key=)'));
     }
     // Anti-CSRF / anti-abuse: request lintas-origin ke path app ditolak.
     const origin = req.headers.origin;
@@ -939,13 +976,13 @@ async function handle(req, res) {
       try { ohost = new URL(origin).host; } catch (e) {}
       const selfHost = String(req.headers.host || '');
       if (ohost && ohost !== selfHost) {
-        return json(res, 403, { error: { type: 'forbidden', message: 'cross-origin ditolak' } });
+        return json(res, 403, errBody(p, 'forbidden', 'cross-origin ditolak'));
       }
     }
     if (rateLimited(req, p)) {
       cors(res);
       res.writeHead(429, { 'content-type': 'application/json; charset=utf-8', 'retry-after': '60' });
-      return res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'terlalu banyak permintaan' } }));
+      return res.end(JSON.stringify(errBody(p, 'rate_limit_error', 'terlalu banyak permintaan')));
     }
   }
 
