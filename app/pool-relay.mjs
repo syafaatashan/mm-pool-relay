@@ -1313,6 +1313,60 @@ async function handle(req, res) {
     return json(res, 200, out);
   }
 
+  // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
+  if (p === '/relay/status' && req.method === 'GET') {
+    const seed = await m4Seed();
+    const rl = rules.get();
+    const st = activator.status();
+    return json(res, 200, {
+      ok: true,
+      service: 'pool-relay',
+      openMode: String(process.env.POOL_RELAY_OPEN || '0') === '1',
+      byok: {
+        anthropicBaseURL: 'https://relay.ashan.my.id/v1',
+        openaiBaseURL: 'https://relay.ashan.my.id/v1',
+        apiKeyHeader: 'x-api-key',
+        authHeader: 'Authorization: Bearer',
+        endpoints: ['/v1/messages', '/v1/chat/completions', '/m4/messages', '/m4/chat/completions', '/v1/models'],
+        providerId: 'custom_provider:relay',
+        note: 'M4 butuh M-Plan atau kredit Token Plan (type-1) pada akun seed; tanpa itu dilayani fallback M3.1-Flash dengan header x-relay-model-actual.'
+      },
+      seed: { email: seed ? mask(String(seed.email || 'seed@m4')) : null, hasToken: !!(seed && seed.accessToken), gid: !!(seed && seed.gid) },
+      m4: { ready: !!st.activated, activated: st.activated, accountsWithMPlan: st.accountsWithMPlan, pinned: st.pinned ? st.pinned.email : null },
+      rules: rl
+    });
+  }
+  if (p === '/relay/models' && req.method === 'GET') {
+    const st = activator.status();
+    const rl = rules.get();
+    return json(res, 200, {
+      object: 'list',
+      data: [
+        { id: 'MiniMax-M4', object: 'model', type: 'model', display_name: 'M4 (relay seed: M-Plan / kredit type-1)', available: !!st.activated, source: 'seed', strict: ['/m4/messages', '/m4/chat/completions'], fallback: rl.account.fallbackModel },
+        { id: 'MiniMax-M3.1-Flash', object: 'model', type: 'model', display_name: 'M3.1-Flash (relay pool)', available: true, source: 'pool' },
+        { id: 'MiniMax-M3', object: 'model', type: 'model', display_name: 'M3 (relay pool)', available: true, source: 'pool' }
+      ]
+    });
+  }
+  if (p === '/relay/byok/verify' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/byok/verify'));
+    const checks = [];
+    for (const m of ['MiniMax-M3.1-Flash', 'MiniMax-M4']) {
+      const t0 = Date.now();
+      try {
+        const body = { model: m, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
+        const r = m === 'MiniMax-M4'
+          ? await m4Upstream('/mavis/api/v1/llm/v1/messages', body, await m4Candidates())
+          : await poolUpstream('/mavis/api/v1/llm/v1/messages', body);
+        let sample = '';
+        if (r.res) { try { const j = await r.res.json(); sample = (Array.isArray(j.content) ? j.content : []).map((c) => c.text || '').join('').slice(0, 80); } catch (e) {} }
+        checks.push({ model: m, status: r.status, ms: Date.now() - t0, ok: r.status === 200, account: r.account ? mask(r.account) : null, sample: sample });
+      } catch (e) { checks.push({ model: m, ok: false, error: String((e && e.message) || e) }); }
+    }
+    const st = activator.status();
+    return json(res, 200, { ok: checks.some((c) => c.ok), key: 'accepted', m4Ready: !!st.activated, checks: checks });
+  }
+
   // ---- Anthropic-compatible (LLM endpoint, streaming) ----
   if (p === '/v1/messages' && req.method === 'POST') return handleAnthropic(req, res, {});
   // ---- jalur M4: model dari klien DITIMPA jadi MiniMax-M4 ----
