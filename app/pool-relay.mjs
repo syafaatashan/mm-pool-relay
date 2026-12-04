@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createActivator } from './m4-activator.mjs';
 import { createRules } from './m4-rules.mjs';
 import { createCreditService } from './m4-credits.mjs';
+import { createCreditEngine } from './m4-credit-engine.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = path.join(HERE, '..', 'electron-rotate');
@@ -719,6 +720,9 @@ const creditService = createCreditService({
   readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
   writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
 });
+// FITUR OWNER: konversi type-2 -> type-1-equivalent di pembukuan kita sendiri +
+// rationing per akun + akuntansi biaya M4 per request (harga API resmi MiniMax).
+const creditEngine = createCreditEngine({ dir: DIR, log, mask, rules });
 function reqPath(req) {
   try { return new URL(req.url || '/', 'http://relay.local').pathname; } catch (e) { return String(req.url || '/'); }
 }
@@ -816,6 +820,23 @@ function m4CreditBacked() {
     }
     return out;
   } catch (e) { return []; }
+}
+// Sniffer usage pada SSE (Anthropic): ambil max input_tokens & output_tokens,
+// lalu dipakai akuntansi biaya M4 (harga API resmi MiniMax).
+function sniffUsage(stream, onUsage) {
+  const dec = new TextDecoder();
+  let buf = '', maxIn = 0, maxOut = 0;
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, ctrl) {
+      ctrl.enqueue(chunk);
+      buf = (buf + dec.decode(chunk, { stream: true })).slice(-16384);
+      const mi = buf.match(/"input_tokens"\s*:\s*(\d+)/g);
+      const mo = buf.match(/"output_tokens"\s*:\s*(\d+)/g);
+      for (const s of (mi || [])) { const v = Number((s.match(/(\d+)/) || [])[1] || 0); if (v > maxIn) maxIn = v; }
+      for (const s of (mo || [])) { const v = Number((s.match(/(\d+)/) || [])[1] || 0); if (v > maxOut) maxOut = v; }
+    },
+    flush() { try { onUsage({ input_tokens: maxIn, output_tokens: maxOut, cache_read_input_tokens: 0 }); } catch (e) {} }
+  }));
 }
 function markM4Account(email) {
   if (!email) return;
@@ -973,6 +994,7 @@ async function handleAnthropic(req, res, opts) {
   };
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
+  let m4Account = null;
   if (useM4) {
     const entitled = await m4HasEntitlement();
     const r = entitled
@@ -1008,6 +1030,7 @@ async function handleAnthropic(req, res, opts) {
       return res.end(t);
     }
     upstream = r.res;
+    m4Account = r.account || null;
     try { res.setHeader('x-relay-model', String(model)); res.setHeader('x-relay-rule', rlDec.reason); } catch (e) {}
   } else {
     const r = await poolUpstream(upath, upstreamBody);
@@ -1021,11 +1044,16 @@ async function handleAnthropic(req, res, opts) {
   }
   if (!body.stream) {
     cors(res);
+    const txt = await upstream.text();
+    if (m4Account && creditEngine.config().enabled) {
+      try { const jj = JSON.parse(txt); if (jj && jj.usage) { const ch = creditEngine.charge(m4Account, jj.usage); if (ch) { res.setHeader('x-relay-m4-cost', String(ch.cost)); res.setHeader('x-relay-budget-remaining', String(ch.remaining)); log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } } } catch (e) {}
+    }
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(await upstream.text());
+    return res.end(txt);
   }
   await sseStart(res);
-  const reader = upstream.body.getReader(); const dec = new TextDecoder();
+  const src = (m4Account && creditEngine.config().enabled) ? sniffUsage(upstream.body, (u) => { try { const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } catch (e) {} }) : upstream.body;
+  const reader = src.getReader(); const dec = new TextDecoder();
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -1051,6 +1079,7 @@ async function handleOpenAI(req, res, opts) {
   };
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
+  let m4Account = null;
   if (useM4) {
     const entitled = await m4HasEntitlement();
     const r = entitled
@@ -1086,6 +1115,7 @@ async function handleOpenAI(req, res, opts) {
       return res.end(t);
     }
     upstream = r.res;
+    m4Account = r.account || null;
     try { res.setHeader('x-relay-model', String(model)); res.setHeader('x-relay-rule', rlDec.reason); } catch (e) {}
   } else {
     const r = await poolUpstream(upath, upstreamBody);
@@ -1414,6 +1444,23 @@ async function handle(req, res) {
     }
     const m4 = await fetch('http://127.0.0.1:' + PORT + '/m4/status').then((x) => x.json()).catch(() => null);
     return json(res, 200, { ok: true, results: results, seeded: seeded, activated: verified, liveTest: liveTest, m4: m4, summary: creditService.summary() });
+  }
+
+  // ---- FITUR OWNER: konversi type-2 -> type-1 (d luar jalur resmi) ----
+  if (p === '/m4/budget' && req.method === 'GET') {
+    return json(res, 200, { ok: true, engine: creditEngine.summary(), ledger: creditService.summary() });
+  }
+  if (p === '/m4/convert/owner' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/convert/owner'));
+    const led = creditService.ledger();
+    const accs = Object.entries(led.accounts || {});
+    let n = 0;
+    for (const [email, a] of accs) {
+      creditEngine.pledge(email, Number(a.type1 || 0), Number(a.type2 || 0));
+      n++;
+    }
+    log('konversi owner: ' + n + ' akun di-pledge (type-2 -> type-1-equiv)');
+    return json(res, 200, { ok: true, pledged: n, engine: creditEngine.summary() });
   }
 
   // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
