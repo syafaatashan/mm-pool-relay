@@ -29,7 +29,7 @@ const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
 // Lokasi modul pool: default ke folder electron-rotate (mode lokal),
 // atau POOL_RELAY_LIB (mode container Northflank: /app/lib).
 // Satu file untuk dua tempat -> tidak ada lagi file yang tertimpa saat deploy.
-const DIST = process.env.POOL_RELAY_LIB || ROTATE; // container: /app (modul pool di app/lib)
+const DIST = process.env.POOL_RELAY_LIB || path.join(HERE, '..', 'electron-rotate', 'dist', 'main', 'modules', 'auth', 'rotate');
 const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
 const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
 const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
@@ -102,14 +102,33 @@ function issueSession(res) {
 }
 
 // ---------- Rate limit per-IP (mencegah pengurasan kredit pool) ----------
+// Dua bucket:
+//  - 'api'    : request yang menyentuh upstream / memakai kuota (POST/PUT/DELETE,
+//               /v1/*, /m4/*, /api/agent/*, /minimax-cloud/*, /mavis/*, /v1/api/*, /matrix/*)
+//               -> ketat, karena inilah yang menguras kredit.
+//  - 'static' : GET shell app, chunk JS/CSS, gambar -> longgar, karena browser app
+//               memuat puluhan chunk per halaman.
+// OPTIONS (preflight CORS) tidak dihitung sama sekali.
 const RATE = new Map();
-function rateLimited(req) {
+const RATE_API = Number(process.env.POOL_RELAY_RATE_API || 120);
+const RATE_STATIC = Number(process.env.POOL_RELAY_RATE_STATIC || 1200);
+const UPSTREAM_RE = /^(\/v1\/|\/m4\/|\/api\/agent\/|\/minimax-cloud\/|\/mavis\/|\/matrix\/|\/v1\/api\/)/;
+function rateBucket(req, p) {
+  const m = String(req.method || 'GET').toUpperCase();
+  if (m === 'OPTIONS') return null;
+  if (m !== 'GET' && m !== 'HEAD') return 'api';
+  return UPSTREAM_RE.test(p) ? 'api' : 'static';
+}
+function rateLimited(req, p) {
+  const bucket = rateBucket(req, p);
+  if (!bucket) return false;
   const ip = String((req.socket && req.socket.remoteAddress) || 'unknown');
   const now = Date.now();
-  const rec = RATE.get(ip);
-  if (!rec || now > rec.reset) { RATE.set(ip, { count: 1, reset: now + 60000 }); return false; }
-  rec.count++;
-  return rec.count > 120;
+  let rec = RATE.get(ip);
+  if (!rec || now > rec.reset) { rec = { api: 0, static: 0, reset: now + 60000 }; RATE.set(ip, rec); }
+  rec[bucket]++;
+  const lim = bucket === 'api' ? RATE_API : RATE_STATIC;
+  return rec[bucket] > lim;
 }
 const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
 const log = (m) => console.log(new Date().toISOString() + ' [pool-relay] ' + m);
@@ -868,7 +887,7 @@ async function handle(req, res) {
         return json(res, 403, { error: { type: 'forbidden', message: 'cross-origin ditolak' } });
       }
     }
-    if (rateLimited(req)) {
+    if (rateLimited(req, p)) {
       cors(res);
       res.writeHead(429, { 'content-type': 'application/json; charset=utf-8', 'retry-after': '60' });
       return res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'terlalu banyak permintaan' } }));
