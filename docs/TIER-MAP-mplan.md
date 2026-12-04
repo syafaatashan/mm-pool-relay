@@ -151,11 +151,45 @@ Kesimpulan: tidak ada akun M-Plan di mesin ini, termasuk akun login desktop. M4 
 dijalankan sampai ada langganan berbayar. Tidak ditemukan jalur gratis - dan tidak ada bukti
 bahwa jalur gratis ada di sisi server, karena gate-nya kuat di server.
 
+## 7b. Menu model per tier (dari halaman /pricing, lewat app-proxy relay)
+
+Halaman GET /pricing (200, 73.658 byte) memuat window.__MX_INIT_STORE__ dengan peta model
+per grup langganan:
+
+```
+models.modelsMap = {
+  '1': {
+    '0': [ { display_name: 'Auto',        model_type: 510 } ],
+    '1': [ { display_name: 'M3',          model_type: 510 } ]
+  },
+  '2': {
+    '2': [ { display_name: 'M3.1-Flash',  model_type: 513 },
+           { display_name: 'M3',          model_type: 510 } ]
+  }
+}
+```
+
+Temuan penting:
+1. M4 TIDAK MUNCUL di menu model untuk akun tanpa M-Plan. Kunci grup menentukan model yang boleh
+   dipilih - jadi gating tier ada juga di lapisan klien (cocok dengan kode asar: gate server-side
+   yang sesungguhnya, klien cuma lapisan UX).
+2. model_type = identitas internal model: 510 = M3 (dan Auto), 513 = M3.1-Flash. M4 punya
+   model_type sendiri yang tidak muncul tanpa langganan M-Plan.
+3. commerce: {} di payload statis -> data harga diambil saat runtime via API, bukan di SSR.
+   Itu sebabnya HTML /pricing tidak memuat harga/combo_id (cobaan parsing $2/$32/$34 ternyata
+   artefak RSC Next.js, bukan harga).
+4. Endpoint katalog harga belum teridentifikasi. Kandidat yang belum diuji: path di bawah /mavis/api/
+   atau /minimax-cloud/api/v1/ yang dipanggil halaman pricing saat runtime.
+
+Skrip: logs/probe-mplan-pricing-page.mjs, logs/grep-pricing-tiers.mjs, logs/grep-model-type.mjs.
+Artefak mentah: logs/pricing-page-_pricing.txt.
+
 ## 8. Yang BELUM TERPETAKAN (gap jujur)
 
-1. Harga dan daftar combo_id per tier - tidak terpetakan. Endpoint katalog combo tidak ditemukan
-   di asar (hanya combo/pay dan change_preview). Perlu dibaca dari runtime web app di
-   /subscribe/token-plan memakai browser session - belum dilakukan.
+1. Harga dan daftar combo_id per tier - MASIH belum terpetakan. Halaman /pricing sudah diambil
+   (73 KB, lihat bagian 7b) tapi datanya di-fetch runtime, tidak ada di HTML (commerce kosong di
+   payload statis). Perlu: (a) buka /pricing di browser session + baca Network tab, atau (b) fuzz
+   path /mavis/api/* dan /minimax-cloud/api/v1/* yang dipanggil halaman pricing saat runtime.
 2. Apakah coding_plan/remains punya endpoint kembar untuk business lain (OpenPlatform) - belum
    diuji comprehensif.
 3. Skema entitlement_denial lengkap - dari kode: entitlement_key, limit, current, denial_code,
