@@ -115,8 +115,15 @@ async function handlePlatform(req, res, url, ident, ctx) {
   } catch (e) { up = null; }
   const st = up ? up.status : 502;
   if (st === 200 || st === 204) {
+    // SENSOR: field api_key berisi KREDENSIAL akun utama (sk-cp-...). Relay ini publik
+    // (mode terbuka), jadi api_key TIDAK boleh diteruskan ke browser - hanya nomor kredit.
+    let safe = text;
+    try {
+      const j = JSON.parse(text);
+      if (j && typeof j === 'object' && j.api_key) { j.api_key = ''; safe = JSON.stringify(j); }
+    } catch (e) {}
     res.writeHead(st, { 'content-type': (up && up.headers.get('content-type')) || 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-    return res.end(text);
+    return res.end(safe);
   }
   // 401/403 -> payload degrade (bukan objek error yg bisa bikin React crash)
   let payload;
