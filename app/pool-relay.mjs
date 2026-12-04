@@ -1384,15 +1384,36 @@ async function handle(req, res) {
   if (p === '/relay/credits/convert' && req.method === 'POST') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/convert'));
     const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
-    const results = await creditService.convertBatch(Number((b && b.limit) || 4), (b && b.email) || null);
-    // Akun yang kini punya type-1 langsung diverifikasi agar jadi kandidat M4.
-    const changed = results.filter((r) => r && r.ok && r.after && Number(r.after.type1 || 0) > 0).map((r) => r.email);
-    let verified = null;
+    let results = [];
+    const single = b && b.email && b.accessToken;
+    if (single) {
+      // Konversi untuk satu akun di luar pool (mis. akun utama owner).
+      results = [await creditService.convertOne(String(b.email), String(b.accessToken), String(b.gid || ''))];
+    } else {
+      results = await creditService.convertBatch(Number((b && b.limit) || 4), (b && b.email) || null);
+    }
+    // Akun yang kini punya type-1 langsung diverifikasi & (bila di luar pool) di-seed.
+    const changed = results.filter((r) => r && r.ok && r.after && Number(r.after.type1 || 0) > 0);
+    let verified = null, seeded = null, liveTest = null;
     if (changed.length) {
-      try { const st = await activator.verify([]); verified = { accounts: st.accounts.length, pinned: st.pinned ? st.pinned.email : null }; } catch (e) {}
+      for (const r of changed) {
+        if (!single) {
+          try { const st = await activator.verify([]); verified = { accounts: st.accounts.length, pinned: st.pinned ? st.pinned.email : null }; } catch (e) {}
+        } else {
+          try {
+            const k2 = fs.readFileSync(path.join(os.homedir(), '.minimax-code-rotate', 'api-key.txt'), 'utf8').trim();
+            const sr = await fetch('http://127.0.0.1:' + PORT + '/m4/seed', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': k2 }, body: JSON.stringify({ email: b.email, accessToken: b.accessToken, refreshToken: b.refreshToken || '', expiresAtMs: Number(b.expiresAtMs || 0), gid: b.gid || '' }) });
+            seeded = { status: sr.status, body: (await sr.text()).slice(0, 160) };
+            const vr = await fetch('http://127.0.0.1:' + PORT + '/m4/verify', { method: 'POST' });
+            verified = { status: vr.status, body: (await vr.text()).slice(0, 200) };
+            const lr = await fetch('http://127.0.0.1:' + PORT + '/m4/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ max_tokens: 256, messages: [{ role: 'user', content: 'Balas satu kata: ok.' }] }) });
+            liveTest = { status: lr.status, body: (await lr.text()).slice(0, 300) };
+          } catch (e) { seeded = { error: String((e && e.message) || e) }; }
+        }
+      }
     }
     const m4 = await fetch('http://127.0.0.1:' + PORT + '/m4/status').then((x) => x.json()).catch(() => null);
-    return json(res, 200, { ok: true, results: results, activated: verified, m4: m4, summary: creditService.summary() });
+    return json(res, 200, { ok: true, results: results, seeded: seeded, activated: verified, liveTest: liveTest, m4: m4, summary: creditService.summary() });
   }
 
   // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
