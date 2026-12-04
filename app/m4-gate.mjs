@@ -33,15 +33,33 @@ export function createGate(opts) {
   // Kapasitas M4 relay = type-1 nyata + pledge type-2 - yang sudah terpakai.
   function capacity() {
     const eng = engine();
-    const accs = Object.values(eng.accounts || {});
-    let realType1 = 0, pledged = 0, used = 0, type2 = 0;
-    for (const a of accs) {
-      realType1 += Number(a.type1 || 0);
+    const cr = credits();
+    const rl = rulesGet() || {};
+    const cv = (rl.credit && rl.credit.conversion) || {};
+    const ratio = Number(cv.ratio || 1);
+    const cap = Number(cv.perAccountCap || 5);
+    // Saldo ASLI dari ledger (dipindai dari API MiniMax).
+    let type1 = 0, type2 = 0;
+    for (const a of Object.values(cr)) { type1 += Number(a.type1 || 0); type2 += Number(a.type2 || 0); }
+    // Akuntansi pemakaian dari engine.
+    let pledged = 0, used = 0, engType1 = 0, engType2 = 0;
+    for (const a of Object.values(eng.accounts || {})) {
       pledged += Number(a.pledged || 0);
       used += Number(a.usedReal || 0) + Number(a.usedPledge || 0);
-      type2 += Number(a.type2 || 0);
+      engType1 += Number(a.type1 || 0);
+      engType2 += Number(a.type2 || 0);
     }
-    return { realType1: r6(realType1), pledged: r6(pledged), used: r6(used), type2: r6(type2), spendable: r6(Math.max(0, realType1 + pledged - used)) };
+    // Kalau ledger pledge (engine) belum terisi, hitung dari ledger dengan
+    // formula yang sama: min(perAccountCap, floor(type2 x ratio)).
+    if (pledged === 0 && type2 > 0) {
+      for (const a of Object.values(cr)) {
+        const t2 = Number(a.type2 || 0);
+        if (t2 > 0) pledged += Math.min(cap, Math.floor(t2 * ratio));
+      }
+    }
+    const realType1 = Math.max(type1, engType1);
+    const poolType2 = Math.max(type2, engType2);
+    return { realType1: r6(realType1), pledged: r6(pledged), used: r6(used), type2: r6(poolType2), spendable: r6(Math.max(0, realType1 + pledged - used)) };
   }
   function r6(n) { return Math.round(Number(n || 0) * 1e6) / 1e6; }
 

@@ -760,6 +760,16 @@ const creditEngine = createCreditEngine({ dir: DIR, log, mask, rules });
 // Metering & penagihan usage LLM di luar server MiniMax: biaya dihitung dari
 // 'usage' respons memakai harga API resmi, dicatat lokal per tenant, kuota ditegakkan.
 const usageMeter = createUsageMeter({ dir: DIR, log, rules });
+// Pastikan akun punya record engine (pledge dari ledger) -> charge() tegak.
+function ensurePledge(email) {
+  if (!email) return;
+  try {
+    if (creditEngine.allowance(email)) return;
+    const led = creditService.ledger();
+    const a = (led.accounts || {})[email] || {};
+    creditEngine.pledge(email, Number(a.type1 || 0), Number(a.type2 || 0));
+  } catch (e) {}
+}
 function tenantOf(req) {
   try {
     const h = req.headers || {};
@@ -1108,6 +1118,7 @@ async function handleAnthropic(req, res, opts) {
         res.setHeader('x-relay-usage-cost', String(um.cost));
         res.setHeader('x-relay-usage-tokens', String(um.totalTokens));
         if (m4Account && creditEngine.config().enabled) {
+          ensurePledge(m4Account);
           const ch = creditEngine.charge(m4Account, jj.usage);
           if (ch) { res.setHeader('x-relay-m4-cost', String(ch.cost)); res.setHeader('x-relay-budget-remaining', String(ch.remaining)); log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); }
         }
@@ -1117,7 +1128,7 @@ async function handleAnthropic(req, res, opts) {
     return res.end(txt);
   }
   await sseStart(res);
-  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } } catch (e) {} });
+  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { ensurePledge(m4Account); const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); } } catch (e) {} });
   const reader = src.getReader(); const dec = new TextDecoder();
   for (;;) {
     const { value, done } = await reader.read();
@@ -1490,7 +1501,16 @@ async function handle(req, res) {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/scan'));
     const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
     const rows = await creditService.scan(Number((b && b.limit) || 12));
-    return json(res, 200, { ok: true, scanned: rows.length, rows: rows, summary: creditService.summary() });
+    // Pledge type-2 -> type-1-equivalent per akun (akuntansi relay). Tanpa ini
+    // engine tidak punya record -> charge()/allowance() tak menegakkan budget.
+    const ledAfter = creditService.ledger();
+    let pledged = 0;
+    for (const [email, a] of Object.entries(ledAfter.accounts || {})) {
+      creditEngine.pledge(email, Number(a.type1 || 0), Number(a.type2 || 0));
+      pledged++;
+    }
+    log('scan kredit: ' + rows.length + ' akun, di-pledge ' + pledged + ' akun');
+    return json(res, 200, { ok: true, scanned: rows.length, pledged: pledged, rows: rows, summary: creditService.summary(), engine: creditEngine.summary() });
   }
   if (p === '/relay/credits/convert' && req.method === 'POST') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/convert'));
