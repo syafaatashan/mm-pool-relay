@@ -239,6 +239,31 @@ dan `/v1/api/user/renewal` (mint JWT 7 hari untuk akun identity) semuanya balas 
 relay jadi open proxy yang memakai kredit 1900 akun pool. Verifikasi: `logs/test-auth-gate.mjs` (25/25),
 `logs/verify-live-hardening.mjs` (20/20 live).
 
+## Aktivasi M-Plan sisi server (m4-activator.mjs)
+
+Relay bisa mencari, memverifikasi, mem-refresh, mem-pin, dan merotasi akun M-Plan sendiri:
+- `quotaOf()` - cek kuota tiap akun via `GET /v1/api/openplatform/coding_plan/remains?business=Agent`
+  (`model_remains` ada + sisa mingguan > 0 = punya M-Plan; `status_code 2062` = tidak punya).
+- `refreshOAuth()` - refresh token OAuth yang lewat (12 jam) via `POST https://account.minimax.io/oauth2/token`,
+  ditulis balik ke `pool-tokens.json`.
+- `verify()` - putar kandidat (cursor rotasi supaya semua pool tersisir), pin akun kuota terbesar ke `m4-accounts.json`.
+- `markExhausted()` - saat upstream balas 402 atau 50110, akun dilepas dari daftar, coba yang berikutnya.
+- Ticker otomatis tiap 15 menit (`POOL_RELAY_M4_TICK_MS`).
+
+Route baru:
+| Route | Fungsi |
+|---|---|
+| `GET /m4/status` | status aktivasi: akun terpinned, sisa kuota, jumlah akun M-Plan |
+| `POST /m4/verify` | verifikasi kandidat sekarang (rotasi cursor) |
+
+Scanner sisi laptop: `logs/scan-mplan-untested.py --batch N --workers 8 --save-tokens --write-state --deploy`
+(device-code login pakai email+password dari `.env`, cek M-Plan per akun, tulis state + sinkron ke bundle Northflank).
+
+Harga M-Plan (katalog resmi via `GET /public/api/openplatform/charge/combo/products?biz_line=2&cycle_type=1&resource_package_type=7`):
+Starter $10 (310001) - Go $22 (320001) - Explore $55 - Build $132 - Scale $200.
+Team Plan $10-$132 **tidak** menyertakan M4 (hanya M3.1-Flash). Tidak ada kartu trial.
+Rincian lengkap: `logs/JALUR-M4-AKTIVASI.md`.
+
 ## Variabel lingkungan
 
 | Variabel | Default | Arti |
@@ -255,6 +280,8 @@ relay jadi open proxy yang memakai kredit 1900 akun pool. Verifikasi: `logs/test
 | `POOL_RELAY_LLM_TRY` | `3` | jumlah akun pool dicoba untuk `/v1/*` (401/402/403 -> ganti akun) |
 | `POOL_RELAY_AGENT_TRY` | `4` | jumlah akun pool dicoba untuk buat sesi agent cloud |
 | `POOL_RELAY_LLM_ORIGIN` | `https://agent.minimax.io` | override origin endpoint LLM (khusus uji lokal dengan mock server) |
+| `POOL_RELAY_M4_TICK_MS` | `900000` | interval aktivator M-Plan (verifikasi kuota + refresh token) |
+| `POOL_RELAY_M4_VERIFY_MS` | `900000` | interval pengukuran kuota M-Plan |
 
 ## Skrip uji M4
 
