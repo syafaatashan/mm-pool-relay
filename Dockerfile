@@ -13,6 +13,7 @@ COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /app/state /etc/mm
 
 ENV NODE_ENV=production \
+    POOL_RELAY_LIB=/app/lib \
     MM_ROTATE_DIR=/app/state \
     MM_ROTATE_ACCOUNTS=/app/state/accounts.env \
     POOL_RELAY_PORT=20260 \

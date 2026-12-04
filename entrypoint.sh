@@ -30,21 +30,21 @@ ingress:
 EOF
 
 # 4) jalankan relay + tunnel, lalu awasi
-node /app/pool-relay.mjs >> /app/state/relay.log 2>&1 &
+node /app/pool-relay.mjs 2>&1 | tee -a /app/state/relay.log &
 RELAY_PID=$!
-${CLOUDFLARED_BIN} tunnel --no-autoupdate --config /app/cloudflared-config.yml run >> /app/state/tunnel.log 2>&1 &
+${CLOUDFLARED_BIN} tunnel --no-autoupdate --config /app/cloudflared-config.yml run 2>&1 | tee -a /app/state/tunnel.log &
 TUNNEL_PID=$!
 log "relay pid=$RELAY_PID tunnel pid=$TUNNEL_PID url=https://${PUBLIC_HOST}"
 
 while true; do
   if ! kill -0 "$RELAY_PID" 2>/dev/null; then
     log "relay mati -> restart"
-    node /app/pool-relay.mjs >> /app/state/relay.log 2>&1 &
+    node /app/pool-relay.mjs 2>&1 | tee -a /app/state/relay.log &
     RELAY_PID=$!
   fi
   if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
     log "tunnel mati -> restart"
-    ${CLOUDFLARED_BIN} tunnel --no-autoupdate --config /app/cloudflared-config.yml run >> /app/state/tunnel.log 2>&1 &
+    ${CLOUDFLARED_BIN} tunnel --no-autoupdate --config /app/cloudflared-config.yml run 2>&1 | tee -a /app/state/tunnel.log &
     TUNNEL_PID=$!
   fi
   sleep 15
