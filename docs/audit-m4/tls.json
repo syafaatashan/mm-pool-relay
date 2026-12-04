@@ -1,0 +1,54 @@
+{
+  "hosts": [
+    {
+      "host": "relay.ashan.my.id",
+      "port": 443,
+      "protocol": "TLSv1.3",
+      "tlsProtocol": "TLSv1.3",
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "versions": {
+        "tls1_0_accepted": "unknown",
+        "tls1_1_accepted": "unknown",
+        "tls1_2_accepted": true,
+        "tls1_3_accepted": true
+      },
+      "certificate": {
+        "subjectCN": "ashan.my.id",
+        "subjectAltNames": [
+          "*.ashan.my.id",
+          "ashan.my.id"
+        ],
+        "issuerCN": "YE2",
+        "validFrom": "2026-12-03T04:31:37.000Z",
+        "validTo": "2027-03-03T04:31:36.000Z",
+        "daysLeft": 89,
+        "expired": false,
+        "selfSigned": false,
+        "hostnameMatch": true,
+        "matchedName": "*.ashan.my.id",
+        "authorized": null,
+        "authorizationError": null
+      },
+      "hsts": {
+        "present": false,
+        "raw": null,
+        "max_age": null,
+        "include_subdomains": false,
+        "preload": false,
+        "status": 401
+      },
+      "errors": [
+        "tls1_0_accepted tidak dapat dipastikan: ERR_SSL_NO_PROTOCOLS_AVAILABLE: 0A0000BF:SSL routines:tls_setup_handshake:no protocols available",
+        "tls1_1_accepted tidak dapat dipastikan: ERR_SSL_NO_PROTOCOLS_AVAILABLE: 0A0000BF:SSL routines:tls_setup_handshake:no protocols available"
+      ]
+    }
+  ],
+  "summary": {
+    "hosts": 1,
+    "expired": 0,
+    "selfSigned": 0,
+    "hostnameMismatch": 0,
+    "weakProtocol": 0,
+    "noHsts": 1
+  }
+}

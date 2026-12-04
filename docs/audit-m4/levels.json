@@ -1,0 +1,39 @@
+{
+  "levels": [
+    {
+      "level": "L0",
+      "need": "tanpa akun",
+      "status": "TERUJI",
+      "verified": "1090 probe ANON (GET/POST/OPTIONS/PUT/DELETE x 218 path): 864x401, 218x204(preflight), 8x200 - hanya /chat dan /health. 32/32 bypass tertutup. Tidak ada endpoint terbuka tanpa auth.",
+      "evidence": "audit-skill/probe_anon.json, logs/test-auth-bypass.mjs"
+    },
+    {
+      "level": "L1",
+      "need": "cookie/session palsu",
+      "status": "TERUJI",
+      "verified": "Cookie mm_pool_sid palsu (forged.sig, kosong, key mentah, signature acak) -> semua 401. Header x-original-url/x-rewrite-url/x-forwarded-path tidak mengubah routing.",
+      "evidence": "logs/test-auth-bypass.mjs"
+    },
+    {
+      "level": "L2",
+      "need": "akun free (akun pool milik sendiri)",
+      "status": "TERUJI",
+      "verified": "IDOR: /credit/details terikat token, param akun lain diabaikan atau 400. Mass assignment field tier -> respons identik (tidak ada perubahan). M4 via jalur lain -> semua 402/denial.",
+      "evidence": "logs/test-ab-ent-03b.mjs, logs/test-ab-ent-07*.mjs"
+    },
+    {
+      "level": "L3",
+      "need": "akun Pro/M-Plan",
+      "status": "BELUM DIUJI",
+      "verified": "Tidak ada akun M-Plan di mesin ini (0 dari 46 kredensial; 269 akun pool discan). Butuh langganan berbayar untuk menguji kelas yang hanya muncul dengan tier tinggi.",
+      "evidence": "logs/probe-mplan-all-creds.mjs"
+    },
+    {
+      "level": "L4",
+      "need": "akun admin",
+      "status": "BELUM DIUJI",
+      "verified": "Tidak ada peran admin di relay; upstream MiniMax di luar scope probe admin.",
+      "evidence": "-"
+    }
+  ]
+}

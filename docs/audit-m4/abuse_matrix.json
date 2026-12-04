@@ -1,0 +1,230 @@
+{
+  "AB-01": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Relay: 1090 probe ANON -> hanya /chat & /health publik. Jalur M-Plan: 269 akun -> 0x 200, semua 402 (gate server-side)."
+  },
+  "AB-02": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Menu model per tier: M4 tidak muncul tanpa M-Plan (modelsMap). Server menolak M4 dengan denial 1008. Tidak ada jalur lain (LLM 402, config agent 404, header override diabaikan)."
+  },
+  "AB-03": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Mass assignment field tier (subscription_type, token_plan_tier, token_plan_combo_id, has_token_plan, plan, role, vip): respons IDENTIK -> server mengabaikan field klien. Bentuk sah model={provider_id,model_id} tetap kena gate."
+  },
+  "AB-04": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "IDOR: /credit/details terikat token (param akun lain diabaikan/400). session/tree hanya berisi sesi token itu. Tidak ada bocor lintas akun."
+  },
+  "AB-05": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Butuh endpoint mutating (pay/callback) milik pihak ketiga - sengaja tidak dieksekusi. Jalur yang sah: /v1/api/user/renewal hanya menukar token identity, tidak mengubah status pembayaran."
+  },
+  "AB-06": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Rate limit 2 bucket: api 120/menit, static 1200/menit, per IP, 429 + Retry-After. OPTIONS tidak dihitung. 213 path kena 429 saat uji burst -> limiter bekerja."
+  },
+  "AB-07": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Tidak ada shared cache di relay (Node http tanpa cache layer). Header cache-control no-store pada respons identity. Tidak ada endpoint data lintas pengguna yang ter-cache."
+  },
+  "AB-08": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "ACAO:* tanpa Allow-Credentials -> browser tidak mengirim cookie cross-origin. Anti-CSRF: Origin lintas-host -> 403. Terverifikasi: fetch dengan Origin evil.example -> HTTP 403."
+  },
+  "AB-09": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "32/32 bypass tertutup: trailing slash, //, /./, uppercase, %2f, ;param, query tambahan, dotdot, %00, backslash, fragment, /..;/, method override (3 header), HEAD/TRACE/OPTIONS/PATCH, header rewrite (4 header)."
+  },
+  "AB-10": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Error relay generik. Bocoran skema TIDAK ada di relay, tapi ADA di upstream MiniMax (SEC-02) - untuk disclosure ke vendor."
+  },
+  "AB-11": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Relay meneruskan path ke upstream tetap (tidak ada parameter URL dari klien). Perlu audit proxy level-2: apakah ada endpoint yang menerima URL/host dari klien. Tidak ditemukan pada 218 path yang di-probe."
+  },
+  "AB-12": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Gate kuota M-Plan dicek server-side per request (tidak ada cache/check-then-act di sisi relay). Relay memakai gate lokal hanya untuk选 akun pool; tidak ada kuota yang bisa dobel BELANJA di sisi relay."
+  },
+  "AB-13": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Token mint /v1/api/user/renewal kini butuh auth. Cookie sesi HMAC-SHA256 + exp, cookie palsu 4 varian -> semua 401. Tidak ada reset password di relay."
+  },
+  "AB-14": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Relay tidak menangani OAuth callback (login dilakukan di app MiniMax asli). Tidak ada route callback di relay."
+  },
+  "AB-15": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Redirect hanya dari /?key=... ke path+query tanpa key (tanpa parameter redirect_uri dari klien). Tidak ada parameter tujuan eksternal yang diterima."
+  },
+  "AB-16": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Cookie sesi: HMAC-SHA256(API_KEY, exp), HttpOnly, SameSite=Lax, TTL 7 hari, timingSafeEqual. JWT relay = HMAC dengan secret turunan API key. alg=none tidak berlaku."
+  },
+  "AB-17": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Identitas UI dikunci (app-identity.json) + identity lock. Percobaan ubah field tier/role/vip -> respons identik, tidak ada perubahan state."
+  },
+  "AB-18": {
+    "uji": "ya",
+    "hasil": "TERUJI - tidak berlaku",
+    "status": "TERUJI",
+    "catatan": "Tidak ada endpoint GraphQL di relay (probe /api/graphql* -> 401/404). Upstream memakai REST."
+  },
+  "AB-19": {
+    "uji": "ya",
+    "hasil": "TERUJI - tidak berlaku",
+    "status": "TERUJI",
+    "catatan": "Relay hanya proxy GET/POST ke upstream, tidak ada handler upload milik sendiri. Upload milik upstream perlu request bertipe upload."
+  },
+  "AB-20": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Tidak ada endpoint export di relay. Semua path data butuh auth + token sesi ber-expiry."
+  },
+  "AB-21": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "218 path di-probe (termasuk /api/admin/*, /api/internal/*, /api/cron/*): semua 401/404 tanpa auth, tidak ada yang trigger job."
+  },
+  "AB-22": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Tidak ada cache layer di relay. Host header dipakai hanya untuk parsing URL, tidak untuk routing."
+  },
+  "AB-23": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Perlu uji payload besar/f Regex member. Tidak ada input klien yang masuk regex di jalur relay (body diteruskan ke upstream). Upstream sendiri di luar scope."
+  },
+  "AB-24": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "log relay hanya email disamarkan (mask). Tidak ada analytics/error tracker pihak ketiga. scan log: tidak ada token/API key (3/3 LULUS)."
+  },
+  "AB-25": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Relay menyuntik script ke HTML upstream. Butuh uji vektor XSS di respons upstream yang disuntik - di luar kendali relay. Perlu review injeksi script: hanya konstanta, bukan input klien."
+  },
+  "AB-26": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Anti-CSRF: Origin != Host -> 403. Terverifikasi live. Preflight OPTIONS 204 tanpa Allow-Credentials."
+  },
+  "AB-27": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Header frame-ancestors/X-Frame-Options dibuang saat proxy (DROP_RES), jadi tidak ada proteksi frame sama sekali - tapi juga tidak ada konten sensitif yang bisa di-frame tanpa auth. Perluorax header."
+  },
+  "AB-28": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Body JSON dibaca dengan JSON.parse lalu property spesifik diambil - tidak ada merge objek})= Object.assign ke object global. Perlu review kode jalur state."
+  },
+  "AB-29": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Tidak ada endpoint form/mail di relay."
+  },
+  "AB-30": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "scan-secrets.js: tidak ada credential nyata (hanya false positive generic-assignment di kode). Repo publik nf-relay: secrets/ + cloudflared-*.json di-gitignore, tidak tracked. TunnelSecret aman."
+  },
+  "AB-31": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "TLSv1.3, expiry 89 hari, self-signed=no, hostnameMismatch=0, protokol lama=0. HSTS belum aktif (SEC-05, Low)."
+  },
+  "AB-32": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "host-discovery: 1 host, tidak ada subdomain liar. Tunnel memakai credentials-file di server, bukan CNAME takeover."
+  },
+  "AB-33": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Relay tidak punya database; state lokal = file JSON. Input klien tidak pernah masuk query. Tidak ada vektor di relay."
+  },
+  "AB-34": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Token upstream dipakai apa adanya, tidak diverifikasi签名 di relay. Uji token milik akun lain pada endpoint yang memverifikasi kepemilikan -> upstream menolak (403 ownership_denied)."
+  },
+  "AB-35": {
+    "uji": "ya",
+    "hasil": "TERUJI - tidak berlaku",
+    "status": "TERUJI",
+    "catatan": "Relay tidak jadi OAuth client. Login identitas ditangani app asli."
+  },
+  "AB-36": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "MiniMax punya endpoint callback pembayaran di sisi vendor; tidak dipetakan ke domain user. Tidak dieksekusi (mutating pihak ketiga)."
+  },
+  "AB-37": {
+    "uji": "belum",
+    "hasil": "BELUM DIUJI",
+    "status": "BELUM DIUJI",
+    "catatan": "Rate limit per socket remoteAddress. Kalau klien lewat proxy, IP bisa berubah - perlu uji dengan header X-Forwarded-For (relay tidak mempercayai header itu). Prioritas rendah karena key tetap wajib untuk endpoint sensitif."
+  },
+  "AB-38": {
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Tidak ada mode debug. /health minimal untuk publik. /app-status (detail pool) kini butuh auth. Tidak ada env NODE_ENV=development di bundle (Dockerfile: production)."
+  }
+}

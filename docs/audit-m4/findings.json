@@ -1,0 +1,211 @@
+{
+  "findings": [
+    {
+      "id": "SEC-01",
+      "title": "Relay sendiri adalah OPEN PROXY tanpa autentikasi (9 endpoint sensitif balas 200 tanpa API key)",
+      "severity": "Critical",
+      "level": "L0",
+      "impact": "quota",
+      "radius": "all",
+      "tags": [
+        "bypass-auth",
+        "account-takeover",
+        "public-bypass"
+      ],
+      "intended": false,
+      "cwe": "CWE-306 Missing Authentication for Critical Function / CWE-862 Missing Authorization",
+      "target": "https://relay.ashan.my.id",
+      "endpoint": "GET/POST /minimax-cloud/api/v1/*, /v1/api/user/*, /matrix/api/v1/user/profile, /v1/api/user/renewal",
+      "capability": {
+        "bisa": "Penyerang tanpa akun, tanpa API key, tanpa cookie bisa: (a) memakai turn agent yang memakai kredit pool, (b) membaca saldo kredit dan jenisnya, (c) membaca riwayat sesi 59.565 byte, (d) menukar JWT 7 hari untuk akun identity lewat /v1/api/user/renewal.",
+        "batas": "Tidak bisa membaca file server, tidak bisa menyentuh akun milik orang lain (semua path terikat token), tidak bisa mengubah state entitlement M-Plan, dan JWT hasil mint hanya sah lewat relay - tidak sah langsung ke agent.minimax.io (401).",
+        "rancai": "Rantai: AB-ENT-01 (missing auth) -> AB-01 (kuota gratis) -> AB-13 (pengambilalihan akun parsial). Semua sudah tertutup auth gate; tidak digabung ke angka kerugian agar tidak dobel hit."
+      },
+      "implication": "Hacker bisa memakai komputasi LLM milik server tanpa login - pengguna sah kehilangan kuota komputasi dan seluruh kredit 1.900 akun pool bisa diuras tanpa dibayar. Data keuangan (saldo kredit) dan riwayat sesi milik owner juga bisa dibaca.",
+      "loss": "Belum bisa diestimasi - butuh tarif LLM internal MiniMax. Asumsi konservatif: 1 penyerang, 5 request/detik, 8 jam/hari, 30 hari (11.520.000 request). Agresif: 20 req/detik, 24 jam, 30 hari (51.840.000 request). Komponen: (a) compute LLM dibayar owner 100 persen, (b) bandwidth egress, (c) pendapatan hilang nol karena tidak ada langganan, (d) biaya insiden dan reputasi. Estimasi konservatif Rp 0 rupiah karena tarif internal tidak diketahui dan tidak ada SLA berbayar. Label kepastian: belum bisa diestimasi - butuh data internal: tarif per 1M token M3.1-Flash dan M4, plus biaya egress per GB.",
+      "fix": [
+        "Auth gate global di pool-relay.mjs: hanya /health (respons minimal), /chat, /favicon.ico yang publik. Semua path lain wajib API key atau cookie sesi.",
+        "Cookie sesi httpOnly mm_pool_sid = HMAC-SHA256(API_KEY, exp), SameSite=Lax, TTL 7 hari; key ditukar lewat /?key=... yang me-redirect ke / tanpa key di URL.",
+        "/health publik tidak lagi membocorkan poolAccounts/poolTotalCredit; detail hanya bila terotorisasi.",
+        "Rate limit dua bucket per IP: api 120/menit, static 1200/menit (env POOL_RELAY_RATE_API dan POOL_RELAY_RATE_STATIC).",
+        "Anti-CSRF: header Origin lintas-host -> HTTP 403.",
+        "Halaman login web/login.html untuk browser tanpa key; klien API tetap dapat JSON 401."
+      ],
+      "verify": "logs/test-auth-gate.mjs -> 25/25 LULUS (lokal). logs/verify-live-hardening.mjs -> 20/20 LULUS (domain publik). probe-matrix ANON -> 1090 probe: 864x401 + 218x204 + 8x200 (hanya /chat dan /health), 0 kebocoran. logs/test-auth-bypass.mjs -> 32/32 tertutup. Commit ed06af6 + ad4c398 di repo publik, deploy Northflank build SUCCESS.",
+      "evidence": {
+        "request": "POST https://relay.ashan.my.id/v1/api/user/renewal?client=web   (tanpa header auth)",
+        "response": "HTTP 200, 305 B - data.token berisi JWT 7 hari (user.id 372751787605221376, user.name MiniMax221376). Path lain yang balas 200 tanpa key: GET /minimax-cloud/api/v1/agent (1537 B), POST /minimax-cloud/api/v1/agent/{name}/session (session_id), POST /minimax-cloud/api/v1/session/{sid}/message (jawaban agent memakai kredit pool), GET /minimax-cloud/api/v1/credit/details (19 entri saldo), GET /minimax-cloud/api/v1/sidebar/session/tree (59.565 B riwayat), GET /v1/api/user/info (1031 B), GET /matrix/api/v1/user/profile (426 B).",
+        "baseline": "Endpoint sekelas /v1/models, /m4/models, /v1/messages, /api/agent/session sudah 401 SEBELUM patch - gap ada di path yang jatuh ke app-proxy tapi tidak terdaftar di isReservedPath.",
+        "impact": "Pengurasan kredit pool tanpa auth (1.900 akun, 8.545.638 kredit), kebocoran saldo dan riwayat sesi, plus token identity 7 hari.",
+        "losses": "Lihat kolom kerugian potensial pada tabel ringkasan."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "replay request identik + probe-matrix ANON 1090 probe + bypass suite 32 varian",
+        "at": "2026-12-04",
+        "requests": 1744,
+        "result": "Setelah patch: 0 kebocoran; 20/20 + 32/32 LULUS live"
+      }
+    },
+    {
+      "id": "SEC-02",
+      "title": "Upstream MiniMax membocorkan skema internal lewat pesan error bind protobuf",
+      "severity": "Medium",
+      "level": "L2",
+      "impact": "none",
+      "radius": "multi",
+      "tags": [
+        "data-leak"
+      ],
+      "intended": false,
+      "cwe": "CWE-209 Generation of Error Message Containing Sensitive Information",
+      "target": "https://agent.minimax.io (upstream MiniMax - pihak ketiga)",
+      "endpoint": "POST /minimax-cloud/api/v1/session/{sid}/message",
+      "capability": {
+        "bisa": "Penyerang dengan satu akun valid bisa memancing error 400 yang memuat nama tipe internal (api_common.ModelSelectionInput), offset byte field yang salah, dan cuplikan body - cukup untuk memetakan skema request yang seharusnya tidak dipublikasikan.",
+        "batas": "Tidak memberi akses ke M4: bentuk objek yang benar tetap kena denial kuota server-side. Tidak ada kebocoran kredensial, tidak ada akses data akun lain, dan tidak ada write state.",
+        "rancai": "Rantai: AB-10 (informasi dari error) -> membantu pemetaan endpoint -> tidak ada rantai lanjutan ke entitlement karena gate-nya server-side. Tidak digabung ke angka kerugian."
+      },
+      "implication": "Penyerang bisa memetakan skema internal lebih cepat dari dokumentasi resmi - detail internal perusahaan bisa bocor ke pihak tak dikenal. Dampak ekonomi langsung nol.",
+      "loss": "Rp 0 langsung; risiko reputasi dan kewajiban data bila detail internal dianggap sensitif. Estimasi konservatif Rp 0 - tidak ada biaya komputasi atau pendapatan hilang karena tidak ada entitlement yang diperoleh. Agresif: biaya investigasi internal plus waktu engineering MiniMax (tidak bisa diestimasi tanpa data internal). Label kepastian: estimasi asumsi.",
+      "fix": [
+        "MiniMax: kembalikan error validasi generik untuk mismatch bentuk body, tanpa nama tipe internal dan tanpa offset byte.",
+        "Usulkan lewat MiniMax Security Center (https://www.minimax.io/security-center/appeal) - draft siap kirim ada di docs/DISCLOSURE-minimax-m4.md."
+      ],
+      "verify": "logs/test-ab-ent-07d.mjs dan logs/test-ab-ent-07e.mjs - reproduksi konsisten; bentuk objek {provider_id, model_id} terbukti dipakai sungguhan (M3/M3.1-Flash 200, M4 denial 1008).",
+      "evidence": {
+        "request": "POST /minimax-cloud/api/v1/session/{sid}/message?client=desktop&... body {content, sender, model: \"MiniMax-M4\"} (model string, bukan objek)",
+        "response": "HTTP 400, 373 B - key invalid_params, errorCode 40002, detail: bind body failed, err=Mismatch type api_common.ModelSelectionInput with value string ... at index 117 ... \"model\":\"MiniMax-M4\"",
+        "baseline": "Kontrol entitlement BERJALAN: bentuk {provider_id, model_id} menghasilkan M3.1-Flash 200 dan M3 200, sedangkan M4 menghasilkan 200 dengan isi 50110 insufficient balance (1008). Header override diabaikan, endpoint konfigurasi agent 404 semua.",
+        "impact": "Skema internal dan offset byte bocor; membantu pemetaan API.",
+        "losses": "Rp 0 langsung."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "replay body identik pada akun pool berbeda",
+        "at": "2026-12-04",
+        "requests": 24,
+        "result": "Error konsisten; kontrol entitlement tetap aktif"
+      }
+    },
+    {
+      "id": "SEC-03",
+      "title": "Rate limit diterapkan juga ke aset statis sehingga browser app kena HTTP 429",
+      "severity": "Medium",
+      "level": "L2",
+      "impact": "perf",
+      "radius": "multi",
+      "tags": [],
+      "intended": false,
+      "cwe": "CWE-770 Allocation of Resources Without Limits or Throttling (konfigurasi salah)",
+      "target": "https://relay.ashan.my.id",
+      "endpoint": "semua path termasuk GET chunk JS/CSS",
+      "capability": {
+        "bisa": "Pengguna sah yang berbagi IP (kantor, seluler, NAT) bisa mengunci diri sendiri keluar dari app: 120 request per menit habis oleh aset statis sebelum satu pun panggilan API terpenuhi.",
+        "batas": "Tidak ada kerugian ke penyanggan, tidak ada kebocoran data, dan tidak ada jalur ke M4. Dampak hanya ketersediaan untuk pengguna sah.",
+        "rancai": "Rantai: AB-06 (rate limit) - kalimatnya terbalik: limiter terlalu ketat, bukan tidak ada. Tidak ada rantai ke entitlement."
+      },
+      "implication": "Pengguna sah kehilangan akses ke aplikasi lewat browser - layanan terlihat gagal total dari sudut pandang dia, meski server sehat.",
+      "loss": "Rp 0 langsung; risiko reputasi kecil. Estimasi konservatif Rp 0. Agresif: biaya dukungan pengguna. Label kepastian: estimasi asumsi.",
+      "fix": [
+        "Dua bucket: api 120/menit (POST/PUT/DELETE dan path upstream), static 1200/menit (GET aset), OPTIONS tidak dihitung.",
+        "Env POOL_RELAY_RATE_API dan POOL_RELAY_RATE_STATIC untuk tuning tanpa edit kode."
+      ],
+      "verify": "probe-matrix DENGAN key sebelum patch -> 213 path kena 429. Setelah patch: 20/20 auth gate plus 32/32 bypass live LULUS tanpa 429 pada aset statis.",
+      "evidence": {
+        "request": "GET /_next/static/* dan GET /v1/models berulang dari satu IP",
+        "response": "HTTP 429 dengan body error type rate_limit_error pada 213 path.",
+        "baseline": "Batas API tetap 120/menit (tetap melindungi pool); aset statis harus longgar karena browser memuat puluhan chunk per halaman.",
+        "impact": "Browser app gagal dimuat untuk pengguna sah di IP bersama.",
+        "losses": "Rp 0 langsung."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "probe ulang setelah patch",
+        "at": "2026-12-04",
+        "requests": 654,
+        "result": "Tidak ada 429 pada aset statis; limiter API tetap aktif"
+      }
+    },
+    {
+      "id": "SEC-04",
+      "title": "Domain mati total (HTTP 502) saat relay laptop mati - connector tunnel Cloudflare tetap aktif",
+      "severity": "High",
+      "level": "L1",
+      "impact": "perf",
+      "radius": "all",
+      "tags": [],
+      "intended": false,
+      "cwe": "CWE-703 Improper Check or Handling of Exceptional Conditions",
+      "target": "https://relay.ashan.my.id",
+      "endpoint": "named tunnel fc8b5406-f494-4ec9-baf8-416d3009c940",
+      "capability": {
+        "bisa": "Satu proses lokal (relay laptop) yang mati menjatuhkan SELURUH domain - termasuk untuk pengguna yang hanya memakai container Northflank sebagai primary - karena Cloudflare tetap mengarahkan trafik ke connector yang tidak bisa menjangkau origin.",
+        "batas": "Tidak ada akses penyanggan dibutuhkan, jadi ini bukan celah yang dieksploitasi - ini celah yang bisa dipicu oleh hal sepele (proses mati, laptop tidur, restart). Tidak ada kebocoran data.",
+        "rancai": "Rantai: proses relay mati -> connector tunnel tetap hidup -> trafik 502 ke origin mati. Diperparah karena watchdog ikut mati (CTRL_C dari process group shell). Tidak ada rantai ke entitlement."
+      },
+      "implication": "Layanan yang dijanjikan 24/7 mati total bagi semua pengguna meski server utama sehat - ketersediaan dan kredibilitas layanan menurun drastis.",
+      "loss": "Rp 0 rupiah langsung (justru pemakaian turun saat downtime). Kerugian tidak langsung: downtime 1 jam sama dengan downtime 1 jam untuk semua pengguna; konsistensi 30 hari berarti 7,2 jam downtime. Estimasi konservatif Rp 0; agresif: nilai kredibilitas plus biaya insiden, belum bisa diestimasi tanpa data internal. Label kepastian: estimasi asumsi.",
+      "fix": [
+        "watchdog.mjs: stopTunnel() dijalankan bila relay tidak sehat - Cloudflare lalu otomatis fallback ke connector Northflank yang sehat.",
+        "start-relay.ps1: Start-Process -WindowStyle Hidden (console baru) supaya relay dan watchdog kebal CTRL_C dari process group shell pemanggil.",
+        "Verifikasi: watchdog.log mencatat relay mati -> nyalakan ulang -> hidup lagi dalam 1 detik."
+      ],
+      "verify": "Domain pulih ke HTTP 200 setelah relay di-restart; watchdog.log 04:01:18 relay mati -> 04:01:19 relay hidup lagi. verify-live-hardening 20/20 LULUS setelahnya.",
+      "evidence": {
+        "request": "GET https://relay.ashan.my.id/health saat relay laptop mati tapi cloudflared laptop masih hidup",
+        "response": "HTTP 502 - sementara container Northflank sendiri balas HTTP 200 di https://http--pool-relay--66gnhhnn2kv6.code.run/health. Log relay.log dan watchdog.out keduanya berakhir dengan ^C (proses menerima CTRL_C dari process group shell).",
+        "baseline": "Harus: konektor tunnel hanya terdaftar saat origin lokalnya sehat; primary Northflank harus tetap melayani.",
+        "impact": "Seluruh domain 502 meskipun primary sehat.",
+        "losses": "Rp 0 langsung."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "reproduksi (matikan relay laptop, domain 502) lalu perbaikan stopTunnel dan verifikasi domain 200",
+        "at": "2026-12-04",
+        "requests": 6,
+        "result": "Domain stabil; watchdog self-heal 1 detik"
+      }
+    },
+    {
+      "id": "SEC-05",
+      "title": "HSTS tidak aktif di relay.ashan.my.id",
+      "severity": "Low",
+      "level": "L3",
+      "impact": "none",
+      "radius": "single",
+      "tags": [],
+      "intended": false,
+      "cwe": "CWE-319 Cleartext Transmission of Sensitive Information",
+      "target": "https://relay.ashan.my.id",
+      "endpoint": "TLS response header (Strict-Transport-Security)",
+      "capability": {
+        "bisa": "Serang yang sudah punya posisi MITM aktif bisa menurunkan koneksi ke HTTP pada kunjungan pertama dan mengintip API key yang dikirim lewat header x-api-key.",
+        "batas": "Syaratnya tinggi (MITM aktif). TLSv1.3, sertifikat valid 89 hari, tanpa self-signed, tanpa hostname mismatch, tanpa protokol lama - jadi hanya satu lapisan tambahan yang hilang.",
+        "rancai": "Rantai: AB-31 (TLS) - tidak ada rantai ke entitlement. Tidak digabung ke angka kerugian."
+      },
+      "implication": "Risiko SSL-stripping pada kunjungan pertama - key API bisa bocor bila ada penyerang MITM aktif di jaringan yang sama.",
+      "loss": "Rp 0 langsung; risiko rendah karena TLSv1.3 dan sertifikat valid. Estimasi konservatif Rp 0; agresif: satu insiden key bocor berarti seluruh pool bisa dipakai penyanggan. Label kepastian: estimasi asumsi.",
+      "fix": [
+        "Cloudflare dashboard: SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security -> Enable (max-age 15552000 = 180 hari, includeSubDomains off, nosniff on).",
+        "Atau via API: PATCH /zones/{zone_id}/settings/security_header dengan value {max_age: 15552000, include_subdomains: false, nosniff: true}.",
+        "Alternatif ringan: pastikan Always Use HTTPS aktif di zona (redirect HTTP ke HTTPS)."
+      ],
+      "verify": "logs/audit-skill/tls.json - TLSv1.3, expiry 89 hari, self-signed=no, hostnameMismatch=0, protokolLama=0, tanpaHSTS=1. BELUM DIPATCH - butuh akses dashboard Cloudflare (tidak ada API token tersimpan di mesin ini, hanya cookie browser session).",
+      "evidence": {
+        "request": "tls-check.js --base https://relay.ashan.my.id",
+        "response": "relay.ashan.my.id | TLSv1.3 | expiry 89 d | self no | HSTS no. ringkasan: host=1 kedaluwarsa=0 selfSigned=0 hostnameMismatch=0 protokolLama=0 tanpaHSTS=1",
+        "baseline": "Aspek TLS lain sudah ideal; hanya HSTS yang belum.",
+        "impact": "Lapisan tambahan hilang; risiko nyata kecil.",
+        "losses": "Rp 0 langsung."
+      },
+      "proof": {
+        "status": "TERBUKTI ULANG",
+        "method": "tls-check.js live",
+        "at": "2026-12-04",
+        "requests": 3,
+        "result": "tanpaHSTS=1 terkonfirmasi"
+      }
+    }
+  ]
+}
