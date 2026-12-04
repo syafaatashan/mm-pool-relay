@@ -6,6 +6,12 @@
 //  3) pin otomatis akun dengan kuota paling besar ke state m4-accounts.json
 //  4) rotasi otomatis saat kuota akun terpakai habis; status lewat /m4/status
 //
+// FLEET (untuk N akun M-Plan): pilih berdasarkan kuotanya, bukan round-robin.
+//   - ledger per akun: sisa kuota mingguan + 5 jam, reset time, status, jumlah panggilan
+//   - picker: pilih akun dengan sisa kuota mingguan terbesar, lewati yang terkuras,
+//     lalu yang paling lama tidak dipakai (rotasi halus)
+//   - circuit breaker: 402/50110 -> karantina sampai reset berikutnya
+//
 // Semua yang dilakukan di sini READ-ONLY ke entitlement MiniMax - tidak mengubah langganan.
 
 import fs from 'node:fs';
@@ -48,7 +54,7 @@ export function createActivator(opts) {
       const j = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
       if (j && Array.isArray(j.accounts)) return j;
     } catch (e) {}
-    return { accounts: [], pinned: null, updatedAt: 0 };
+    return { accounts: [], pinned: null, updatedAt: 0, fleet: {} };
   }
 
   function writeState(s) {
@@ -127,6 +133,29 @@ export function createActivator(opts) {
     return null;
   }
 
+  // ---------- FLEET ----------
+  function fleetOf(st) {
+    if (!st.fleet || typeof st.fleet !== 'object') st.fleet = {};
+    return st.fleet;
+  }
+
+  // Urutan kandidat M4: skor kuota tertinggi, lalu paling lama tidak dipakai.
+  function rankFleet(st) {
+    const fleet = fleetOf(st);
+    const now = Date.now();
+    const live = [];
+    for (const email of (st.accounts || [])) {
+      const f = fleet[email];
+      if (!f) continue;
+      if (f.quarantinedUntil && f.quarantinedUntil > now) continue;
+      if (f.weeklyPct === 0 && !f.unlimited) continue;
+      const score = f.unlimited ? 1000 : (f.weeklyPct === null || f.weeklyPct === undefined ? 1 : f.weeklyPct);
+      live.push({ email, score, lastUsed: f.lastUsed || 0, f });
+    }
+    live.sort((a, b) => (b.score - a.score) || (a.lastUsed - b.lastUsed));
+    return live;
+  }
+
   async function verify(candidates) {
     const st = readState();
     // Kandidat: akun terverifikasi + potongan pool yang dirotasi (cursor) supaya
@@ -138,21 +167,88 @@ export function createActivator(opts) {
     for (let i = 0; i < Math.min(WIN, all.length); i++) list.push(all[(start + i) % all.length]);
     const cursor = all.length ? (start + WIN) % all.length : 0;
     const found = [];
+    const fleet = fleetOf(st);
     for (const email of list) {
       const tok = await freshToken(email);
       if (!tok) continue;
       const q = await quotaOf(tok);
       if (q.hasQuota) {
         found.push({ email, quota: q });
+        const prev = fleet[email] || {};
+        fleet[email] = Object.assign({}, prev, {
+          weeklyPct: q.weeklyPct, intervalPct: q.intervalPct, unlimited: !!q.unlimited,
+          modelName: q.modelName, checkedAt: Date.now(),
+          quarantinedUntil: q.active ? 0 : (prev.quarantinedUntil || 0),
+        });
         log('M-Plan aktif: ' + mask(email) + ' weekly=' + q.weeklyPct + '% interval=' + q.intervalPct + '%' + (q.unlimited ? ' unlimited' : ''));
+      } else {
+        fleet[email] = Object.assign({}, fleet[email] || {}, { checkedAt: Date.now(), hasQuota: false });
       }
     }
     found.sort((a, b) => (b.quota.weeklyPct || 0) - (a.quota.weeklyPct || 0));
     const pinned = found[0] || null;
     const accounts = found.map((f) => f.email);
-    writeState({ accounts, pinned: pinned ? { email: pinned.email, quota: pinned.quota, checkedAt: Date.now() } : null, updatedAt: Date.now(), cursor });
+    writeState({ accounts, pinned: pinned ? { email: pinned.email, quota: pinned.quota, checkedAt: Date.now() } : null, updatedAt: Date.now(), cursor, fleet });
     lastVerify = Date.now();
     return { accounts, pinned, cursor };
+  }
+
+  // Ambil kandidat terurut untuk satu request M4 (fleet-aware).
+  async function pickCandidates(extraEmails) {
+    const st = readState();
+    const fleet = fleetOf(st);
+    const out = [];
+    const seen = new Set();
+    const add = (email, token) => {
+      if (!email || !token || seen.has(email)) return;
+      seen.add(email);
+      out.push({ email, token });
+    };
+    // 1) fleet: skor kuota tertinggi
+    for (const r of rankFleet(st)) {
+      const tok = await freshToken(r.email);
+      if (tok) add(r.email, tok);
+    }
+    // 2) akun terverifikasi lain - TAPI lewati yang tahu sudah tidak punya kuota
+    const nowMs = Date.now();
+    for (const email of (st.accounts || [])) {
+      if (out.length >= 8) break;
+      const f = fleet[email];
+      if (f && !f.unlimited && f.weeklyPct === 0) continue;
+      if (f && f.quarantinedUntil && f.quarantinedUntil > nowMs) continue;
+      const tok = await freshToken(email);
+      if (tok) add(email, tok);
+    }
+    // 3) kandidat tambahan (mis. pin eksplisit)
+    for (const email of (extraEmails || [])) {
+      if (out.length >= 8) break;
+      const tok = await freshToken(email);
+      if (tok) add(email, tok);
+    }
+    return out;
+  }
+
+  function recordUse(email, status, bodyText) {
+    const st = readState();
+    const fleet = fleetOf(st);
+    const f = Object.assign({}, fleet[email] || { calls: 0 });
+    f.calls = Number(f.calls || 0) + 1;
+    f.lastUsed = Date.now();
+    if (status === 402 || (bodyText && String(bodyText).indexOf('50110') !== -1)) {
+      // kuota habis -> karantina 30 menit (kuota mungkin reset)
+      f.quarantinedUntil = Date.now() + 30 * 60 * 1000;
+      f.lastError = 'quota-exhausted';
+      if (f.weeklyPct !== null && f.weeklyPct !== undefined) f.weeklyPct = 0;
+    } else if (status === 401) {
+      f.lastError = 'token-invalid';
+    } else if (status === 200) {
+      f.lastError = '';
+      if (!f.unlimited && f.weeklyPct !== null && f.weeklyPct !== undefined) {
+        f.weeklyPct = Math.max(0, f.weeklyPct - 1);
+      }
+    }
+    fleet[email] = f;
+    writeState(Object.assign({}, st, { fleet, updatedAt: Date.now() }));
   }
 
   async function ensureFresh() {
@@ -160,7 +256,7 @@ export function createActivator(opts) {
     if (!st.pinned || !st.pinned.email) return null;
     const tok = await freshToken(st.pinned.email);
     if (!tok) {
-      writeState({ accounts: st.accounts.filter((e) => e !== st.pinned.email), pinned: null, updatedAt: Date.now() });
+      writeState({ accounts: st.accounts.filter((e) => e !== st.pinned.email), pinned: null, updatedAt: Date.now(), fleet: fleetOf(st) });
       return null;
     }
     return { email: st.pinned.email, token: tok };
@@ -170,8 +266,39 @@ export function createActivator(opts) {
     const st = readState();
     const accounts = st.accounts.filter((e) => e !== email);
     const pinned = st.pinned && st.pinned.email === email ? null : st.pinned;
-    writeState({ accounts, pinned, updatedAt: Date.now() });
+    const fleet = fleetOf(st);
+    if (fleet[email]) { fleet[email].quarantinedUntil = Date.now() + 30 * 60 * 1000; fleet[email].weeklyPct = 0; }
+    writeState({ accounts, pinned, updatedAt: Date.now(), fleet });
     log('M4 kuota habis untuk ' + mask(email) + ' -> dilepas dari daftar');
+  }
+
+  function fleetStatus() {
+    const st = state || readState();
+    const fleet = fleetOf(st);
+    const now = Date.now();
+    const rows = Object.keys(fleet).map((email) => {
+      const f = fleet[email];
+      return {
+        email,
+        weeklyPct: f.weeklyPct === undefined ? null : f.weeklyPct,
+        intervalPct: f.intervalPct === undefined ? null : f.intervalPct,
+        unlimited: !!f.unlimited,
+        calls: f.calls || 0,
+        lastUsed: f.lastUsed || 0,
+        quarantined: !!(f.quarantinedUntil && f.quarantinedUntil > now),
+        quarantinedUntil: f.quarantinedUntil || 0,
+        lastError: f.lastError || '',
+      };
+    });
+    rows.sort((a, b) => (b.weeklyPct || 0) - (a.weeklyPct || 0));
+    return {
+      accounts: rows.length,
+      withQuota: rows.filter((r) => (r.weeklyPct || 0) > 0 || r.unlimited).length,
+      quarantined: rows.filter((r) => r.quarantined).length,
+      totalCalls: rows.reduce((s, r) => s + (r.calls || 0), 0),
+      pinned: st.pinned ? st.pinned.email : null,
+      rows,
+    };
   }
 
   function status() {
@@ -187,5 +314,5 @@ export function createActivator(opts) {
     };
   }
 
-  return { readState, writeState, quotaOf, refreshOAuth, freshToken, verify, ensureFresh, markExhausted, status, STATE_FILE };
+  return { readState, writeState, quotaOf, refreshOAuth, freshToken, verify, ensureFresh, markExhausted, status, fleetStatus, pickCandidates, recordUse, STATE_FILE };
 }

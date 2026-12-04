@@ -65,7 +65,7 @@ const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
 
 // ---------- Sesi browser (cookie httpOnly) ----------
 // Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
-// kredensial. Supaya tidak jadi OPEN PROXY, shell hanya dilepas kalauæ¥è®¿
+// kredensial. Supaya tidak jadi OPEN PROXY, shell hanya dilepas kalau pengunjung
 // punya API key (header/Authorization/?key=) atau cookie sesi yang ditandatangani.
 const PUBLIC_PATHS = new Set(['/health', '/chat', '/chat/', '/index.html', '/favicon.ico']);
 const SESSION_COOKIE = 'mm_pool_sid';
@@ -664,9 +664,10 @@ async function m4Candidates() {
     if (!cred || !cred.email || seen.has(cred.email) || out.length >= lim) return;
     seen.add(cred.email); out.push(cred);
   };
-  // 0) AKUN TERVERIFIKASI M-PLAN (aktivator: kuota dicek, token di-refresh otomatis)
-  const pinned = await activator.ensureFresh();
-  if (pinned) push({ email: pinned.email, token: pinned.token });
+  // 0) FLEET M-PLAN: dipilih berdasarkan sisa kuota (bukan round-robin),
+  //    akun terkuras dikarantina, token di-refresh otomatis.
+  const fleetPicks = await activator.pickCandidates([]);
+  for (const c of fleetPicks) push(c);
   // 1) pin eksplisit (env) - boleh akun M-Plan di luar pool
   const pin = String(process.env.POOL_RELAY_M4_ACCOUNT || '').trim();
   if (pin) {
@@ -731,9 +732,11 @@ async function m4Upstream(path, upstreamBody, candidates) {
       if (res.status === 401) markBadAccount(cred.email);
       // 402 / 50110 = kuota M-Plan akun ini habis -> lepas dari daftar, coba akun lain.
       if (res.status === 402 || t.indexOf('50110') !== -1) activator.markExhausted(cred.email);
+      activator.recordUse(cred.email, res.status, t);
       log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;
     }
+    activator.recordUse(cred.email, res.status, '');
     markM4Account(cred.email);
     return { status: res.status, res, text: '', account: cred.email };
   }
@@ -987,6 +990,16 @@ async function handle(req, res) {
     const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
     const r = await activator.verify(cands);
     return json(res, 200, { verified: r.accounts.length, accounts: r.accounts, pinned: r.pinned ? { email: r.pinned.email, quota: r.pinned.quota } : null });
+  }
+
+  // ---- status fleet M-Plan (N akun, berbasis kuota) ----
+  if (p === '/m4/fleet' && req.method === 'GET') {
+    const fs2 = activator.fleetStatus();
+    return json(res, 200, {
+      accounts: fs2.accounts, withQuota: fs2.withQuota, quarantined: fs2.quarantined,
+      totalCalls: fs2.totalCalls, pinned: fs2.pinned, rows: fs2.rows,
+      note: 'Fleet M-Plan: pilih akun berdasarkan sisa kuota (weekly/5-jam), akun terkuras dikarantina 30 menit, token di-refresh otomatis.',
+    });
   }
 
   // ---- status aktivasi M-Plan (server sendiri) ----
