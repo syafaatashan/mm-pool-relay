@@ -1,0 +1,17 @@
+<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pool Relay - Login</title>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0e11;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}
+.box{background:#12161b;border:1px solid #232a33;border-radius:14px;padding:28px;width:min(420px,92vw)}
+h1{font-size:18px;margin:0 0 6px}p{color:#8b949e;font-size:13px;margin:0 0 18px}
+input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #2b3440;background:#0e1216;color:#e6e8eb;font-size:14px}
+button{margin-top:12px;width:100%;padding:10px 12px;border:0;border-radius:9px;background:#ffd700;color:#0b0e11;font-weight:700;cursor:pointer}
+.err{color:#ff7b72;font-size:12px;min-height:16px;margin-top:10px}</style></head><body>
+<div class="box"><h1>Pool Relay</h1><p>Masukkan API key pool. Key ditukar menjadi cookie sesi (httpOnly) lalu dihapus dari URL.</p>
+<input id="k" type="password" placeholder="API key pool" autofocus>
+<button id="go">Masuk</button><div class="err" id="e"></div></div>
+<script>
+var k=document.getElementById("k"),go=document.getElementById("go"),e=document.getElementById("e");
+go.onclick=function(){var v=k.value.trim();if(!v){e.textContent="API key kosong.";return;}location.href="/?key="+encodeURIComponent(v);};
+k.addEventListener("keydown",function(ev){if(ev.key==="Enter")go.click();});
+</script></body></html>

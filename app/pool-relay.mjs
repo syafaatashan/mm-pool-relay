@@ -1,4 +1,4 @@
-// pool-relay.mjs - Relay web untuk agent.minimax.io memakai credit POOL.
+﻿// pool-relay.mjs - Relay web untuk agent.minimax.io memakai credit POOL.
 //
 // FUNGSI
 //   1) Web chat (satu halaman) untuk agent MiniMax (Mavis cloud agent),
@@ -29,7 +29,7 @@ const ROTATE = HERE; // bundle mandiri (modul pool di app/lib)
 // Lokasi modul pool: default ke folder electron-rotate (mode lokal),
 // atau POOL_RELAY_LIB (mode container Northflank: /app/lib).
 // Satu file untuk dua tempat -> tidak ada lagi file yang tertimpa saat deploy.
-const DIST = process.env.POOL_RELAY_LIB || path.join(HERE, '..', 'electron-rotate', 'dist', 'main', 'modules', 'auth', 'rotate');
+const DIST = process.env.POOL_RELAY_LIB || ROTATE; // container: /app (modul pool di app/lib)
 const DIR = process.env.MM_ROTATE_DIR || path.join(os.homedir(), '.minimax-code-rotate');
 const PORT = Number(process.env.POOL_RELAY_PORT || 20260);
 const HOST = process.env.POOL_RELAY_HOST || '127.0.0.1';
@@ -61,6 +61,56 @@ const appProxy = await import(pathToFileURL(path.join(HERE, 'app-proxy.mjs')).hr
 // API key klien relay. Bawaan: api-key.txt di state dir.
 // Override env dipakai untuk instance uji (mis. devtest) tanpa menyentuh key asli.
 const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
+
+// ---------- Sesi browser (cookie httpOnly) ----------
+// Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
+// kredensial. Supaya tidak jadi OPEN PROXY, shell hanya dilepas kalauæ¥è®¿
+// punya API key (header/Authorization/?key=) atau cookie sesi yang ditandatangani.
+const SESSION_COOKIE = 'mm_pool_sid';
+const SESSION_TTL = 7 * 86400;
+function sessionSecret() {
+  return crypto.createHash('sha256').update('mm-pool-sid|' + (API_KEY || 'no-key')).digest('hex');
+}
+function sessionToken(ttlSec) {
+  const exp = String(Math.floor(Date.now() / 1000) + (ttlSec || SESSION_TTL));
+  const sig = crypto.createHmac('sha256', sessionSecret()).update(exp).digest('hex');
+  return exp + '.' + sig;
+}
+function sessionCookie() {
+  return SESSION_COOKIE + '=' + sessionToken() + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + SESSION_TTL;
+}
+function validSession(tok) {
+  if (!tok || !API_KEY) return false;
+  const parts = String(tok).split('.');
+  if (parts.length !== 2) return false;
+  const exp = Number(parts[0]);
+  if (!Number.isFinite(exp) || exp * 1000 < Date.now()) return false;
+  const want = crypto.createHmac('sha256', sessionSecret()).update(parts[0]).digest('hex');
+  const a = Buffer.from(want); const b = Buffer.from(parts[1]);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function sessionFromReq(req) {
+  const raw = String(req.headers.cookie || '');
+  for (const part of raw.split(';')) {
+    const kv = part.trim().split('=');
+    if (kv[0] === SESSION_COOKIE) return decodeURIComponent(kv.slice(1).join('=') || '');
+  }
+  return '';
+}
+function issueSession(res) {
+  try { res.setHeader('set-cookie', sessionCookie()); } catch (e) {}
+}
+
+// ---------- Rate limit per-IP (mencegah pengurasan kredit pool) ----------
+const RATE = new Map();
+function rateLimited(req) {
+  const ip = String((req.socket && req.socket.remoteAddress) || 'unknown');
+  const now = Date.now();
+  const rec = RATE.get(ip);
+  if (!rec || now > rec.reset) { RATE.set(ip, { count: 1, reset: now + 60000 }); return false; }
+  rec.count++;
+  return rec.count > 120;
+}
 const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
 const log = (m) => console.log(new Date().toISOString() + ' [pool-relay] ' + m);
 const mask = (e) => String(e || '').slice(0, 6) + '***';
@@ -497,7 +547,8 @@ async function bodyOf(req) {
 }
 function authorized(req, url) {
   if (!API_KEY) return true;
-  return authMod.isAuthorized(req, API_KEY, url);
+  if (authMod.isAuthorized(req, API_KEY, url)) return true;
+  return validSession(sessionFromReq(req));
 }
 async function sseStart(res) {
   cors(res);
@@ -784,7 +835,51 @@ async function handle(req, res) {
 
   if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); return res.end(); }
 
+  // ---------- AUTH GATE GLOBAL ----------
+  // Hanya /health (minim), /chat (shell statis) dan /favicon.ico yang publik.
+  // Semua path lain WAJIB punya API key atau cookie sesi -> mencegah open proxy.
+  const PUBLIC_PATHS = new Set(['/health', '/chat', '/chat/', '/index.html', '/favicon.ico']);
+  if (!PUBLIC_PATHS.has(p)) {
+    const qKey = url.searchParams.get('key');
+    if (p === '/' && qKey && API_KEY && qKey === API_KEY) {
+      // Tukar key -> cookie sesi, lalu buang key dari URL (jangan bocor di history/referrer).
+      url.searchParams.delete('key');
+      const clean = url.pathname + (url.search ? url.search : '');
+      res.writeHead(302, { location: clean, 'set-cookie': sessionCookie(), 'cache-control': 'no-store' });
+      return res.end();
+    }
+    if (!authorized(req, url)) {
+      // Browser (Accept: text/html) -> halaman login; klien API -> 401 JSON.
+      const accept = String(req.headers.accept || '');
+      if (p === '/' && accept.includes('text/html')) {
+        const html = fs.readFileSync(path.join(HERE, 'web', 'login.html'), 'utf8');
+        res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        return res.end(html);
+      }
+      return json(res, 401, { error: { type: 'authentication_error', message: 'API key pool wajib (x-api-key / Authorization: Bearer / ?key=)' } });
+    }
+    // Anti-CSRF / anti-abuse: request lintas-origin ke path app ditolak.
+    const origin = req.headers.origin;
+    if (origin) {
+      let ohost = '';
+      try { ohost = new URL(origin).host; } catch (e) {}
+      const selfHost = String(req.headers.host || '');
+      if (ohost && ohost !== selfHost) {
+        return json(res, 403, { error: { type: 'forbidden', message: 'cross-origin ditolak' } });
+      }
+    }
+    if (rateLimited(req)) {
+      cors(res);
+      res.writeHead(429, { 'content-type': 'application/json; charset=utf-8', 'retry-after': '60' });
+      return res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'terlalu banyak permintaan' } }));
+    }
+  }
+
   if (p === '/health') {
+    // Minimal untuk publik; detail pool hanya bila terotorisasi.
+    if (!authorized(req, url)) {
+      return json(res, 200, { ok: true, service: 'pool-relay' });
+    }
     const rank = poolMod.readPoolRanking(DIR);
     const exhausted = poolMod.readPoolExhausted(DIR);
     return json(res, 200, {
@@ -825,11 +920,6 @@ async function handle(req, res) {
       appSessionsMapped: Object.keys(appSessions).length,
       mergeAccounts: Number(process.env.POOL_RELAY_MERGE_ACCOUNTS || 6),
     });
-  }
-
-  // Gate API key hanya untuk endpoint milik relay; path app asli diteruskan.
-  if (appProxy.isReservedPath(p) && !authorized(req, url)) {
-    return json(res, 401, { error: { type: 'authentication_error', message: 'API key pool wajib (x-api-key / Authorization: Bearer / ?key=)' } });
   }
 
   // ---- model list (LLM endpoint) ----
