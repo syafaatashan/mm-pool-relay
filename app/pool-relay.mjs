@@ -25,6 +25,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createActivator } from './m4-activator.mjs';
 import { createRules } from './m4-rules.mjs';
+import { createCreditService } from './m4-credits.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = path.join(HERE, '..', 'electron-rotate');
@@ -712,6 +713,12 @@ const activator = createActivator({
 // Semua akun kita diarahkan ke M4 lewat satu akun seed. Aturan ini yang menentukan
 // pemaksaan model, jalur kandidat, fallback, dan "arming" flag kredit Token Plan.
 const rules = createRules({ dir: DIR, log });
+// Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
+const creditService = createCreditService({
+  dir: DIR, log, mask,
+  readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
+  writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
+});
 function reqPath(req) {
   try { return new URL(req.url || '/', 'http://relay.local').pathname; } catch (e) { return String(req.url || '/'); }
 }
@@ -1362,6 +1369,30 @@ async function handle(req, res) {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules/enforce'));
     const out = await enforceM4Rules();
     return json(res, 200, out);
+  }
+
+  // ---- KONVERSI KREDIT type-2 -> type-1 (backend) ----
+  if (p === '/relay/credits' && req.method === 'GET') {
+    return json(res, 200, { ok: true, service: 'pool-relay credit-converter', summary: creditService.summary() });
+  }
+  if (p === '/relay/credits/scan' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/scan'));
+    const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
+    const rows = await creditService.scan(Number((b && b.limit) || 12));
+    return json(res, 200, { ok: true, scanned: rows.length, rows: rows, summary: creditService.summary() });
+  }
+  if (p === '/relay/credits/convert' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/convert'));
+    const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
+    const results = await creditService.convertBatch(Number((b && b.limit) || 4), (b && b.email) || null);
+    // Akun yang kini punya type-1 langsung diverifikasi agar jadi kandidat M4.
+    const changed = results.filter((r) => r && r.ok && r.after && Number(r.after.type1 || 0) > 0).map((r) => r.email);
+    let verified = null;
+    if (changed.length) {
+      try { const st = await activator.verify([]); verified = { accounts: st.accounts.length, pinned: st.pinned ? st.pinned.email : null }; } catch (e) {}
+    }
+    const m4 = await fetch('http://127.0.0.1:' + PORT + '/m4/status').then((x) => x.json()).catch(() => null);
+    return json(res, 200, { ok: true, results: results, activated: verified, m4: m4, summary: creditService.summary() });
   }
 
   // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
