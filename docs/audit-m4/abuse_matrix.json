@@ -60,10 +60,10 @@
     "catatan": "Error relay generik. Bocoran skema TIDAK ada di relay, tapi ADA di upstream MiniMax (SEC-02) - untuk disclosure ke vendor."
   },
   "AB-11": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Relay meneruskan path ke upstream tetap (tidak ada parameter URL dari klien). Perlu audit proxy level-2: apakah ada endpoint yang menerima URL/host dari klien. Tidak ditemukan pada 218 path yang di-probe."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Tidak ada endpoint yang menerima URL/host dari klien. 5 vektor diuji (webhook?url=, /api/proxy?url=, /v1/api/fetch?target=, /agent?url=, /api/agent/turn?upstream=) - semua 404 atau mengabaikan parameter; tidak ada metadata instance atau 127.0.0.1 yang terbaca."
   },
   "AB-12": {
     "uji": "ya",
@@ -78,10 +78,10 @@
     "catatan": "Token mint /v1/api/user/renewal kini butuh auth. Cookie sesi HMAC-SHA256 + exp, cookie palsu 4 varian -> semua 401. Tidak ada reset password di relay."
   },
   "AB-14": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Relay tidak menangani OAuth callback (login dilakukan di app MiniMax asli). Tidak ada route callback di relay."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Diff 3 kasus (/login tanpa param, code+state palsu, code+state+redirect_uri luar): payload token injeksi IDENTIK (user.id sama, signature sama), tidak ada cookie sesi mm_pool_sid diterbitkan, dan tidak ada Location redirect ke domain luar. Callback /callback, /oauth/callback -> 404 tanpa Location."
   },
   "AB-15": {
     "uji": "ya",
@@ -109,9 +109,9 @@
   },
   "AB-19": {
     "uji": "ya",
-    "hasil": "TERUJI - tidak berlaku",
+    "hasil": "TERUJI - tertutup",
     "status": "TERUJI",
-    "catatan": "Relay hanya proxy GET/POST ke upstream, tidak ada handler upload milik sendiri. Upload milik upstream perlu request bertipe upload."
+    "catatan": "Tidak ada endpoint upload milik relay: /v1/files/upload, /upload, /api/upload tidak mengembalikan 200. Relay hanya meneruskan path, tidak ada handler file di sisi sendiri."
   },
   "AB-20": {
     "uji": "ya",
@@ -123,7 +123,7 @@
     "uji": "ya",
     "hasil": "TERUJI - tertutup",
     "status": "TERUJI",
-    "catatan": "218 path di-probe (termasuk /api/admin/*, /api/internal/*, /api/cron/*): semua 401/404 tanpa auth, tidak ada yang trigger job."
+    "catatan": "218 path di-probe (termasuk /api/admin/*, /api/internal/*, /api/cron/*): semua 401/404 tanpa auth. Uji tambahan 6 path cron/internal/admin eksplisit (/api/cron/run, /api/internal/keys, /api/admin/shell, /api/admin/sql, /internal/health, /_internal/tasks) -> semua 404, tidak ada yang memicu job."
   },
   "AB-22": {
     "uji": "ya",
@@ -132,10 +132,10 @@
     "catatan": "Tidak ada cache layer di relay. Host header dipakai hanya untuk parsing URL, tidak untuk routing."
   },
   "AB-23": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Perlu uji payload besar/f Regex member. Tidak ada input klien yang masuk regex di jalur relay (body diteruskan ke upstream). Upstream sendiri di luar scope."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Payload 200.000 karakter (body): HTTP 200 dalam 3,4 detik, tidak hang. Payload tanda kurung 40.000 (serangan regex): HTTP 200 dalam 1,6 detik. Field model 100.000 karakter: HTTP 400 dalam 1,0 detik. Tidak ada latensi melonjak."
   },
   "AB-24": {
     "uji": "ya",
@@ -144,10 +144,10 @@
     "catatan": "log relay hanya email disamarkan (mask). Tidak ada analytics/error tracker pihak ketiga. scan log: tidak ada token/API key (3/3 LULUS)."
   },
   "AB-25": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Relay menyuntik script ke HTML upstream. Butuh uji vektor XSS di respons upstream yang disuntik - di luar kendali relay. Perlu review injeksi script: hanya konstanta, bukan input klien."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Script yang diinjeksi ke HTML upstream (2.122 byte) diperiksa: TIDAK membaca input klien (tidak ada QS.get, searchParams, location.search, document.referrer), hanya berisi konstanta + token identity relay (localStorage.setItem _token, mm_pool_marker, document.cookie), dan tidak memuat markup executable (img/onerror/javascript:/innerHTML=)."
   },
   "AB-26": {
     "uji": "ya",
@@ -162,16 +162,16 @@
     "catatan": "Header frame-ancestors/X-Frame-Options dibuang saat proxy (DROP_RES), jadi tidak ada proteksi frame sama sekali - tapi juga tidak ada konten sensitif yang bisa di-frame tanpa auth. Perluorax header."
   },
   "AB-28": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Body JSON dibaca dengan JSON.parse lalu property spesifik diambil - tidak ada merge objek})= Object.assign ke object global. Perlu review kode jalur state."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "3 payload __proto__ / constructor.prototype / __proto__ di body /v1/messages: HTTP 200 normal, tidak ada field polluted di respons, dan request sesudahnya normal (tanpa efek samping)."
   },
   "AB-29": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Tidak ada endpoint form/mail di relay."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Tidak ada endpoint form/mail di relay: /api/contact, /api/feedback, /api/subscribe, /v1/api/email/send -> semua 404, tidak ada aksi kirim."
   },
   "AB-30": {
     "uji": "ya",
@@ -192,10 +192,10 @@
     "catatan": "host-discovery: 1 host, tidak ada subdomain liar. Tunnel memakai credentials-file di server, bukan CNAME takeover."
   },
   "AB-33": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Relay tidak punya database; state lokal = file JSON. Input klien tidak pernah masuk query. Tidak ada vektor di relay."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Relay tidak punya database (state lokal = file JSON, input klien tak pernah masuk query). Uji tetap dilakukan: SQLi di body model -> 400 invalid_request_error; operator NoSQL $ne -> 400; session_id SQLi -> 200 dengan session_id valid milik pool (tidak ada data bocor); agent_name path traversal -> tidak ada file yang terbaca."
   },
   "AB-34": {
     "uji": "ya",
@@ -216,10 +216,10 @@
     "catatan": "MiniMax punya endpoint callback pembayaran di sisi vendor; tidak dipetakan ke domain user. Tidak dieksekusi (mutating pihak ketiga)."
   },
   "AB-37": {
-    "uji": "belum",
-    "hasil": "BELUM DIUJI",
-    "status": "BELUM DIUJI",
-    "catatan": "Rate limit per socket remoteAddress. Kalau klien lewat proxy, IP bisa berubah - perlu uji dengan header X-Forwarded-For (relay tidak mempercayai header itu). Prioritas rendah karena key tetap wajib untuk endpoint sensitif."
+    "uji": "ya",
+    "hasil": "TERUJI - tertutup",
+    "status": "TERUJI",
+    "catatan": "Spoof header X-Forwarded-For dan X-Real-IP dengan IP berbeda setiap request TIDAK melewati limiter - HTTP 429 tetap muncul (limiter memakai socket remoteAddress, bukan header)."
   },
   "AB-38": {
     "uji": "ya",

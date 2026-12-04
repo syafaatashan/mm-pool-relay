@@ -317,33 +317,33 @@ Matriks di bawah dari probe-matrix.js terhadap 218 endpoint dengan 5 method (GET
 | AB-08 | ya | TERUJI - tertutup | TERUJI | ACAO:* tanpa Allow-Credentials -> browser tidak mengirim cookie cross-origin. Anti-CSRF: Origin lintas-host -> 403. Terverifikasi: fetch dengan Origin evil.example -> HTTP 403. |
 | AB-09 | ya | TERUJI - tertutup | TERUJI | 32/32 bypass tertutup: trailing slash, //, /./, uppercase, %2f, ;param, query tambahan, dotdot, %00, backslash, fragment, /..;/, method override (3 header), HEAD/TRACE/OPTIONS/PATCH, header rewrite (4 header). |
 | AB-10 | ya | TERUJI - tertutup | TERUJI | Error relay generik. Bocoran skema TIDAK ada di relay, tapi ADA di upstream MiniMax (SEC-02) - untuk disclosure ke vendor. |
-| AB-11 | belum | BELUM DIUJI | BELUM DIUJI | Relay meneruskan path ke upstream tetap (tidak ada parameter URL dari klien). Perlu audit proxy level-2: apakah ada endpoint yang menerima URL/host dari klien. Tidak ditemukan pada 218 path yang di-probe. |
+| AB-11 | ya | TERUJI - tertutup | TERUJI | Tidak ada endpoint yang menerima URL/host dari klien. 5 vektor diuji (webhook?url=, /api/proxy?url=, /v1/api/fetch?target=, /agent?url=, /api/agent/turn?upstream=) - semua 404 atau mengabaikan parameter; tidak ada metadata instance atau 127.0.0.1 yang terbaca. |
 | AB-12 | ya | TERUJI - tertutup | TERUJI | Gate kuota M-Plan dicek server-side per request (tidak ada cache/check-then-act di sisi relay). Relay memakai gate lokal hanya untuk选 akun pool; tidak ada kuota yang bisa dobel BELANJA di sisi relay. |
 | AB-13 | ya | TERUJI - tertutup | TERUJI | Token mint /v1/api/user/renewal kini butuh auth. Cookie sesi HMAC-SHA256 + exp, cookie palsu 4 varian -> semua 401. Tidak ada reset password di relay. |
-| AB-14 | belum | BELUM DIUJI | BELUM DIUJI | Relay tidak menangani OAuth callback (login dilakukan di app MiniMax asli). Tidak ada route callback di relay. |
+| AB-14 | ya | TERUJI - tertutup | TERUJI | Diff 3 kasus (/login tanpa param, code+state palsu, code+state+redirect_uri luar): payload token injeksi IDENTIK (user.id sama, signature sama), tidak ada cookie sesi mm_pool_sid diterbitkan, dan tidak ada Location redirect ke domain luar. Callback /callback, /oauth/callback -> 404 tanpa Location. |
 | AB-15 | ya | TERUJI - tertutup | TERUJI | Redirect hanya dari /?key=... ke path+query tanpa key (tanpa parameter redirect_uri dari klien). Tidak ada parameter tujuan eksternal yang diterima. |
 | AB-16 | ya | TERUJI - tertutup | TERUJI | Cookie sesi: HMAC-SHA256(API_KEY, exp), HttpOnly, SameSite=Lax, TTL 7 hari, timingSafeEqual. JWT relay = HMAC dengan secret turunan API key. alg=none tidak berlaku. |
 | AB-17 | ya | TERUJI - tertutup | TERUJI | Identitas UI dikunci (app-identity.json) + identity lock. Percobaan ubah field tier/role/vip -> respons identik, tidak ada perubahan state. |
 | AB-18 | ya | TERUJI - tidak berlaku | TERUJI | Tidak ada endpoint GraphQL di relay (probe /api/graphql* -> 401/404). Upstream memakai REST. |
-| AB-19 | ya | TERUJI - tidak berlaku | TERUJI | Relay hanya proxy GET/POST ke upstream, tidak ada handler upload milik sendiri. Upload milik upstream perlu request bertipe upload. |
+| AB-19 | ya | TERUJI - tertutup | TERUJI | Tidak ada endpoint upload milik relay: /v1/files/upload, /upload, /api/upload tidak mengembalikan 200. Relay hanya meneruskan path, tidak ada handler file di sisi sendiri. |
 | AB-20 | ya | TERUJI - tertutup | TERUJI | Tidak ada endpoint export di relay. Semua path data butuh auth + token sesi ber-expiry. |
-| AB-21 | ya | TERUJI - tertutup | TERUJI | 218 path di-probe (termasuk /api/admin/*, /api/internal/*, /api/cron/*): semua 401/404 tanpa auth, tidak ada yang trigger job. |
+| AB-21 | ya | TERUJI - tertutup | TERUJI | 218 path di-probe (termasuk /api/admin/*, /api/internal/*, /api/cron/*): semua 401/404 tanpa auth. Uji tambahan 6 path cron/internal/admin eksplisit (/api/cron/run, /api/internal/keys, /api/admin/shell, /api/admin/sql, /internal/health, /_internal/tasks) -> semua 404, tidak ada yang memicu job. |
 | AB-22 | ya | TERUJI - tertutup | TERUJI | Tidak ada cache layer di relay. Host header dipakai hanya untuk parsing URL, tidak untuk routing. |
-| AB-23 | belum | BELUM DIUJI | BELUM DIUJI | Perlu uji payload besar/f Regex member. Tidak ada input klien yang masuk regex di jalur relay (body diteruskan ke upstream). Upstream sendiri di luar scope. |
+| AB-23 | ya | TERUJI - tertutup | TERUJI | Payload 200.000 karakter (body): HTTP 200 dalam 3,4 detik, tidak hang. Payload tanda kurung 40.000 (serangan regex): HTTP 200 dalam 1,6 detik. Field model 100.000 karakter: HTTP 400 dalam 1,0 detik. Tidak ada latensi melonjak. |
 | AB-24 | ya | TERUJI - tertutup | TERUJI | log relay hanya email disamarkan (mask). Tidak ada analytics/error tracker pihak ketiga. scan log: tidak ada token/API key (3/3 LULUS). |
-| AB-25 | belum | BELUM DIUJI | BELUM DIUJI | Relay menyuntik script ke HTML upstream. Butuh uji vektor XSS di respons upstream yang disuntik - di luar kendali relay. Perlu review injeksi script: hanya konstanta, bukan input klien. |
+| AB-25 | ya | TERUJI - tertutup | TERUJI | Script yang diinjeksi ke HTML upstream (2.122 byte) diperiksa: TIDAK membaca input klien (tidak ada QS.get, searchParams, location.search, document.referrer), hanya berisi konstanta + token identity relay (localStorage.setItem _token, mm_pool_marker, document.cookie), dan tidak memuat markup executable (img/onerror/javascript:/innerHTML=). |
 | AB-26 | ya | TERUJI - tertutup | TERUJI | Anti-CSRF: Origin != Host -> 403. Terverifikasi live. Preflight OPTIONS 204 tanpa Allow-Credentials. |
 | AB-27 | ya | TERUJI - tertutup | TERUJI | Header frame-ancestors/X-Frame-Options dibuang saat proxy (DROP_RES), jadi tidak ada proteksi frame sama sekali - tapi juga tidak ada konten sensitif yang bisa di-frame tanpa auth. Perluorax header. |
-| AB-28 | belum | BELUM DIUJI | BELUM DIUJI | Body JSON dibaca dengan JSON.parse lalu property spesifik diambil - tidak ada merge objek})= Object.assign ke object global. Perlu review kode jalur state. |
-| AB-29 | belum | BELUM DIUJI | BELUM DIUJI | Tidak ada endpoint form/mail di relay. |
+| AB-28 | ya | TERUJI - tertutup | TERUJI | 3 payload __proto__ / constructor.prototype / __proto__ di body /v1/messages: HTTP 200 normal, tidak ada field polluted di respons, dan request sesudahnya normal (tanpa efek samping). |
+| AB-29 | ya | TERUJI - tertutup | TERUJI | Tidak ada endpoint form/mail di relay: /api/contact, /api/feedback, /api/subscribe, /v1/api/email/send -> semua 404, tidak ada aksi kirim. |
 | AB-30 | ya | TERUJI - tertutup | TERUJI | scan-secrets.js: tidak ada credential nyata (hanya false positive generic-assignment di kode). Repo publik nf-relay: secrets/ + cloudflared-*.json di-gitignore, tidak tracked. TunnelSecret aman. |
 | AB-31 | ya | TERUJI - tertutup | TERUJI | TLSv1.3, expiry 89 hari, self-signed=no, hostnameMismatch=0, protokol lama=0. HSTS belum aktif (SEC-05, Low). |
 | AB-32 | ya | TERUJI - tertutup | TERUJI | host-discovery: 1 host, tidak ada subdomain liar. Tunnel memakai credentials-file di server, bukan CNAME takeover. |
-| AB-33 | belum | BELUM DIUJI | BELUM DIUJI | Relay tidak punya database; state lokal = file JSON. Input klien tidak pernah masuk query. Tidak ada vektor di relay. |
+| AB-33 | ya | TERUJI - tertutup | TERUJI | Relay tidak punya database (state lokal = file JSON, input klien tak pernah masuk query). Uji tetap dilakukan: SQLi di body model -> 400 invalid_request_error; operator NoSQL $ne -> 400; session_id SQLi -> 200 dengan session_id valid milik pool (tidak ada data bocor); agent_name path traversal -> tidak ada file yang terbaca. |
 | AB-34 | ya | TERUJI - tertutup | TERUJI | Token upstream dipakai apa adanya, tidak diverifikasi签名 di relay. Uji token milik akun lain pada endpoint yang memverifikasi kepemilikan -> upstream menolak (403 ownership_denied). |
 | AB-35 | ya | TERUJI - tidak berlaku | TERUJI | Relay tidak jadi OAuth client. Login identitas ditangani app asli. |
 | AB-36 | belum | BELUM DIUJI | BELUM DIUJI | MiniMax punya endpoint callback pembayaran di sisi vendor; tidak dipetakan ke domain user. Tidak dieksekusi (mutating pihak ketiga). |
-| AB-37 | belum | BELUM DIUJI | BELUM DIUJI | Rate limit per socket remoteAddress. Kalau klien lewat proxy, IP bisa berubah - perlu uji dengan header X-Forwarded-For (relay tidak mempercayai header itu). Prioritas rendah karena key tetap wajib untuk endpoint sensitif. |
+| AB-37 | ya | TERUJI - tertutup | TERUJI | Spoof header X-Forwarded-For dan X-Real-IP dengan IP berbeda setiap request TIDAK melewati limiter - HTTP 429 tetap muncul (limiter memakai socket remoteAddress, bukan header). |
 | AB-38 | ya | TERUJI - tertutup | TERUJI | Tidak ada mode debug. /health minimal untuk publik. /app-status (detail pool) kini butuh auth. Tidak ada env NODE_ENV=development di bundle (Dockerfile: production). |
 
 ## 6. Temuan
@@ -558,15 +558,7 @@ relay.ashan.my.id | TLSv1.3 | expiry 89 d | self no | HSTS no. ringkasan: host=1
 Semua baris di bawah berarti belum ada bukti, bukan berarti aman.
 
 - AB-05 - belum diuji
-- AB-11 - belum diuji
-- AB-14 - belum diuji
-- AB-23 - belum diuji
-- AB-25 - belum diuji
-- AB-28 - belum diuji
-- AB-29 - belum diuji
-- AB-33 - belum diuji
 - AB-36 - belum diuji
-- AB-37 - belum diuji
 - L3 - belum diuji
 - L4 - belum diuji
 
