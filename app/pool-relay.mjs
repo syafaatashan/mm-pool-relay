@@ -559,10 +559,28 @@ async function mergeTree() {
   log('merge tree: ' + sessions.length + ' task dari ' + creds.length + ' akun pool');
   return sessions;
 }
+// Token WEB utuh (JWT dari login web) untuk host platform.minimax.io (openplatform).
+// Token OAuth pool (mmoat_*) TIDAK berlaku di host itu -> 401 "not login".
+// Sumber: browser-account.json (token) lalu identity-backup.json (token).
+let platformTokenCache = { token: '', at: 0 };
+async function platformToken() {
+  if (platformTokenCache.at && Date.now() - platformTokenCache.at < 60000) return platformTokenCache.token;
+  let tok = '';
+  for (const f of ['browser-account.json', 'identity-backup.json']) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8'));
+      if (j && typeof j.token === 'string' && j.token.length > 100) { tok = j.token; break; }
+    } catch (e) {}
+  }
+  platformTokenCache = { token: tok, at: Date.now() };
+  if (!tok) log('platform token: tidak ditemukan (browser-account.json / identity-backup.json) -> /__platform degrade ke nol');
+  return tok;
+}
 const APP_CTX = {
   log: (m) => log(m),
   fetchUpstream: (u, o) => fetch(u, o),
   identity: () => appIdentityInfo(),
+  platformToken: () => platformToken(),
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
   deviceCred: (k) => deviceCred(k),

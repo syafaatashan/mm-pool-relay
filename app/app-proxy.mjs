@@ -31,6 +31,11 @@ function retoken(url, token) {
 }
 
 const UPSTREAM = 'https://agent.minimax.io';
+// Host openplatform. Browser app memanggilnya LANGSUNG (cross-origin) -> CORS diblokir
+// + token fake -> 401 "not login" (pre-existing, juga terjadi saat pakai API key).
+// Di-proxy balik ke relay via prefix /__platform -> jadi same-origin, tanpa CORS.
+const PLATFORM_ORIGIN = 'https://platform.minimax.io';
+const PLATFORM_PREFIX = '/__platform';
 const TOKEN_KEY = '_token';
 const DETAIL_KEY = 'user_detail_agent';
 const TREE_PATH = '/minimax-cloud/api/v1/sidebar/session/tree';
@@ -68,8 +73,8 @@ function injectScript(html, ident) {
     'localStorage.setItem(' + JSON.stringify(DETAIL_KEY) + ',' + JSON.stringify(JSON.stringify(detail)) + ');' +
     'localStorage.setItem("mm_pool_marker",String(Date.now()));' +
     'document.cookie=' + JSON.stringify(TOKEN_KEY + '=' + ident.jwt + '; path=/; SameSite=None; Secure') + ';' +
-    'var O=location.origin,S="https://agent-stream.minimax.io";' +
-    'function fx(u){try{u=String(u);if(u.indexOf(S)===0)return O+u.slice(S.length);}catch(x){}return u;}' +
+    'var O=location.origin,S="https://agent-stream.minimax.io",P="https://platform.minimax.io",PP=' + JSON.stringify(PLATFORM_PREFIX) + ';' +
+    'function fx(u){try{u=String(u);if(u.indexOf(P)===0)return O+PP+u.slice(P.length);if(u.indexOf(S)===0)return O+u.slice(S.length);}catch(x){}return u;}' +
     'var of=window.fetch;if(of)window.fetch=function(i,o){try{if(typeof i==="string")i=fx(i);else if(i&&i.url){var n=fx(i.url);if(n!==i.url)i=new Request(n,i);}}catch(x){}return of.call(window,i,o);};' +
     'try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){return oo.call(this,m,fx(u),arguments[2],arguments[3]);};}catch(x){}' +
     'try{var OE=window.EventSource;if(OE){var NE=function(u,c){return new OE(fx(u),c);};NE.prototype=OE.prototype;window.EventSource=NE;}}catch(x){}' +
@@ -90,9 +95,46 @@ function pickHeaders(upstream) {
   return out;
 }
 
+// Proxy untuk host openplatform (platform.minimax.io).
+// - /public/* : katalog publik, diteruskan apa adanya (tanpa auth).
+// - sisanya  : butuh login. Tanpa token web asli yang valid, upstream balas 401
+//              -> vormen yg dikembalikan error (React crash) jadi kami give back
+//              payload valid dgn nilai nol (app tetap jalan, M-Plan = 0 sesuai kenyataan).
+async function handlePlatform(req, res, url, ident, ctx) {
+  const rest = url.pathname.slice(PLATFORM_PREFIX.length) || '/';
+  const q = new URLSearchParams(url.search);
+  q.delete('token');
+  const target = PLATFORM_ORIGIN + rest + (q.toString() ? '?' + q.toString() : '');
+  const headers = { accept: 'application/json', 'user-agent': 'MiniMaxAgent' };
+  const wt = ctx.platformToken ? await ctx.platformToken() : '';
+  if (wt) headers.token = wt;
+  let up = null, text = '';
+  try {
+    up = await ctx.fetchUpstream(target, { method: req.method, headers });
+    text = await up.text();
+  } catch (e) { up = null; }
+  const st = up ? up.status : 502;
+  if (st === 200 || st === 204) {
+    res.writeHead(st, { 'content-type': (up && up.headers.get('content-type')) || 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(text);
+  }
+  // 401/403 -> payload degrade (bukan objek error yg bisa bikin React crash)
+  let payload;
+  if (/token_plan_credit/.test(rest)) {
+    payload = { total_credits: 0, used_credits: 0, remaining_credits: 0, api_key: '', balance_breakdown: { total_balance: 0, buckets: [] }, token_plan_credit_fallback_enabled: true, enable_credit_first_for_high_cost: false, base_resp: { status_code: 0, status_msg: 'success' } };
+  } else {
+    payload = { data: null, base_resp: { status_code: 0, status_msg: 'success' } };
+  }
+  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  return res.end(JSON.stringify(payload));
+}
+
 export async function handleAppProxy(req, res, url, ctx) {
   const ident = await getIdentity(ctx);
   const method = req.method;
+  if (url.pathname === PLATFORM_PREFIX || url.pathname.startsWith(PLATFORM_PREFIX + '/')) {
+    return handlePlatform(req, res, url, ident, ctx);
+  }
 
   if (method === 'GET' && url.pathname === '/v1/api/user/info') {
     const body = JSON.stringify({ data: { userInfo: { name: ident.name || 'MiniMax504995', avatar: ident.avatar || '', userID: ident.userID || '', phone: '', vipInfo: { type: 0, expireTime: 0 }, avatarInfo: { small: ident.avatar || '', medium: ident.avatar || '', large: ident.avatar || '', oversize: ident.avatar || '' }, description: '', realUserID: ident.realUserID || '', extra: {}, email: '', retentionDays: 28, canAffiliate: false, createTime: 0, subUserAvatar: '', subUserName: ident.name || '', subUserSocialMediaUrl: '' }, relation: 0 }, statusInfo: { code: 0, httpCode: 0, message: 'Success' } });
