@@ -1154,6 +1154,13 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  // Header keamanan yang berlaku untuk SEMUA respons (ditambahkan di origin,
+  // jadi tidak perlu akses dashboard Cloudflare untuk mengaktifkan HSTS).
+  const hstsMaxAge = Number(process.env.POOL_RELAY_HSTS_MAX_AGE || 15552000); // 180 hari
+  if (hstsMaxAge > 0) res.setHeader('Strict-Transport-Security', 'max-age=' + hstsMaxAge);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
   handle(req, res).catch((e) => {
     const msg = String((e && e.message) || e);
     log('ERROR ' + msg);
