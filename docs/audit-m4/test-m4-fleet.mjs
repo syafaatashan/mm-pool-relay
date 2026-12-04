@@ -50,22 +50,34 @@ const order1 = p1.map((c) => c.email.replace('fleet-', '').replace('@outlook.com
 ck('pilih berdasarkan sisa kuota (90 > 50 > 0)', order1[0] === 'a' && order1[1] === 'b', 'urutan=' + order1.join(','));
 ck('akun kuota 0 TIDAK dipilih', !order1.includes('c'), 'urutan=' + order1.join(','));
 
-act.recordUse('fleet-a@outlook.com', 402, 'insufficient balance (1008)');
+// KLASIFIKASI GATE:
+//  402 tanpa 50110 = akun tidak punya langganan M-Plan -> TANPA karantina
+//  50110            = kuota M-Plan habis -> karantina 30 menit
+act.recordUse('fleet-a@outlook.com', 402, '{"type":"error","error":{"type":"insufficient_balance_error","message":"insufficient balance (1008)"}}');
 const p2 = await act.pickCandidates([]);
 const order2 = p2.map((c) => c.email.replace('fleet-', '').replace('@outlook.com', ''));
-ck('akun kena 402 -> dikarantina, tidak dipilih lagi', !order2.includes('a'), 'urutan=' + order2.join(','));
+ck('402 (tanpa langganan) -> tidak dipilih lagi', !order2.includes('a'), 'urutan=' + order2.join(','));
 
 const fs2 = act.fleetStatus();
 const rowA = fs2.rows.find((r) => r.email === 'fleet-a@outlook.com');
-ck('fleet mencatat karantina 30 menit', rowA && rowA.quarantined === true, 'quarantinedUntil dalam ' + Math.round(((rowA.quarantinedUntil || 0) - Date.now()) / 60000) + ' menit');
-ck('fleet mencatat error terakhir', rowA && rowA.lastError === 'quota-exhausted', 'lastError=' + (rowA && rowA.lastError));
+ck('402 TIDAK dikarantina (bukan masalah kuota)', rowA && rowA.quarantined === false, 'quarantined=' + (rowA && rowA.quarantined));
+ck('402 dicatat sebagai no-subscription', rowA && rowA.lastError === 'no-subscription', 'lastError=' + (rowA && rowA.lastError));
+ck('402 tidak memaksa weeklyPct jadi 0', rowA && rowA.weeklyPct === 90, 'weeklyPct=' + (rowA && rowA.weeklyPct));
 ck('fleet menghitung total panggilan', fs2.totalCalls === 1, 'totalCalls=' + fs2.totalCalls);
 
-act.recordUse('fleet-b@outlook.com', 200, '');
+// 50110 = kuota M-Plan habis -> HARUS dikarantina
+act.recordUse('fleet-b@outlook.com', 402, '{"type":"error","message":"50110: insufficient balance"}');
+const rowB0 = act.fleetStatus().rows.find((r) => r.email === 'fleet-b@outlook.com');
+ck('50110 -> dikarantina 30 menit', rowB0 && rowB0.quarantined === true, 'quarantinedUntil dalam ' + Math.round(((rowB0.quarantinedUntil || 0) - Date.now()) / 60000) + ' menit');
+ck('50110 -> lastError=quota-exhausted', rowB0 && rowB0.lastError === 'quota-exhausted', 'lastError=' + (rowB0 && rowB0.lastError));
+const p2b = await act.pickCandidates([]);
+ck('akun 50110 tidak dipilih selagi dikarantina', !p2b.map((c) => c.email).includes('fleet-b@outlook.com'), 'kandidat=' + p2b.length);
+
+act.recordUse('fleet-c@outlook.com', 200, '');
 const p3 = await act.pickCandidates([]);
-const rowB = act.fleetStatus().rows.find((r) => r.email === 'fleet-b@outlook.com');
-ck('panggilan 200 menurunkan sisa kuota mingguan', rowB && rowB.weeklyPct === 49, 'weeklyPct=' + (rowB && rowB.weeklyPct));
-ck('fleet: withQuota menghitung akun yang masih punya kuota', act.fleetStatus().withQuota === 1, 'withQuota=' + act.fleetStatus().withQuota);
+const rowC = act.fleetStatus().rows.find((r) => r.email === 'fleet-c@outlook.com');
+ck('panggilan 200 menurunkan sisa kuota mingguan', rowC && rowC.weeklyPct === 0, 'weeklyPct=' + (rowC && rowC.weeklyPct));
+ck('fleet: withQuota menghitung akun yang masih punya kuota', act.fleetStatus().withQuota === 0, 'withQuota=' + act.fleetStatus().withQuota);
 
 const st = act.readState();
 ck('state tetap menyimpan daftar akun', Array.isArray(st.accounts) && st.accounts.length === 3, 'accounts=' + (st.accounts || []).length);
