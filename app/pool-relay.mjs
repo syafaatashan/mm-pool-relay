@@ -311,20 +311,26 @@ async function credForEmail(email) {
 }
 async function deviceCred(key) {
   if (!key) return null;
-  const email = deviceAccounts[key] || deterministicAccount(key);
-  if (!email) return null;
-  let cred = await credForEmail(email);
-  if (!cred) {
-    // akun pilihan deterministik bermasalah/kering -> pakai akun pool lain
-    const used = [...new Set(Object.values(deviceAccounts))];
-    const p = await poolMod.poolCredential(DIR, { exclude: used, minCredit: Number(process.env.POOL_RELAY_MIN_CREDIT || 20), log: () => {} });
-    if (!p) return null;
-    deviceAccounts[key] = p.email; saveDevices();
-    log('device ' + key.slice(0, 18) + ' -> akun pool ' + String(p.email).slice(0, 4) + '*** (rotasi)');
-    return { email: p.email, token: p.token };
+  const list = poolAccountList();
+  if (!list.length) return null;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  const start = h % list.length;
+  // Fallback juga DETERMINISTIK: coba akun berikutnya di urutan yang sama,
+  // supaya 2 instance (laptop & Northflank) selalu memilih akun yang sama
+  // untuk device yang sama -> agent-list & pembuatan sesi tidak beda akun.
+  for (let i = 0; i < Math.min(list.length, 4); i++) {
+    const email = list[(start + i) % list.length];
+    const cred = await credForEmail(email);
+    if (cred) {
+      if (deviceAccounts[key] !== email) {
+        deviceAccounts[key] = email; saveDevices();
+        log('device ' + key.slice(0, 18) + ' -> akun pool ' + String(email).slice(0, 4) + '***' + (i ? ' (fallback ' + i + ')' : ''));
+      }
+      return cred;
+    }
   }
-  deviceAccounts[key] = email;
-  return cred;
+  return null;
 }
 const OWNER_FILE = path.join(DIR, 'app-session-owners.json');
 let sessionOwners = {};
