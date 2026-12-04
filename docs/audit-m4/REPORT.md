@@ -45,7 +45,7 @@ Tidak ada klaim 100 persen tercakup - lihat bagian Cakupan dan Gap.
 | SEC-02 | Upstream MiniMax membocorkan skema internal lewat pesan error bind protobuf | Medium | L2 | Penyerang bisa memetakan skema internal lebih cepat dari dokumentasi resmi - detail internal perusahaan bisa bocor ke pihak tak dikenal. Dampak ekonomi langsung nol. | Rp 0 langsung; risiko reputasi dan kewajiban data bila detail internal dianggap sensitif. Estimasi konservatif Rp 0 - tidak ada biaya komputasi atau pendapatan hilang karena tidak ada entitlement yang diperoleh. Agresif: biaya investigasi internal plus waktu engineering MiniMax (tidak bisa diestimasi tanpa data internal). Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
 | SEC-03 | Rate limit diterapkan juga ke aset statis sehingga browser app kena HTTP 429 | Medium | L2 | Pengguna sah kehilangan akses ke aplikasi lewat browser - layanan terlihat gagal total dari sudut pandang dia, meski server sehat. | Rp 0 langsung; risiko reputasi kecil. Estimasi konservatif Rp 0. Agresif: biaya dukungan pengguna. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
 | SEC-04 | Domain mati total (HTTP 502) saat relay laptop mati - connector tunnel Cloudflare tetap aktif | High | L1 | Layanan yang dijanjikan 24/7 mati total bagi semua pengguna meski server utama sehat - ketersediaan dan kredibilitas layanan menurun drastis. | Rp 0 rupiah langsung (justru pemakaian turun saat downtime). Kerugian tidak langsung: downtime 1 jam sama dengan downtime 1 jam untuk semua pengguna; konsistensi 30 hari berarti 7,2 jam downtime. Estimasi konservatif Rp 0; agresif: nilai kredibilitas plus biaya insiden, belum bisa diestimasi tanpa data internal. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
-| SEC-05 | HSTS tidak aktif di relay.ashan.my.id | Low | L3 | Risiko SSL-stripping pada kunjungan pertama - key API bisa bocor bila ada penyerang MITM aktif di jaringan yang sama. | Rp 0 langsung; risiko rendah karena TLSv1.3 dan sertifikat valid. Estimasi konservatif Rp 0; agresif: satu insiden key bocor berarti seluruh pool bisa dipakai penyanggan. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
+| SEC-05 | HSTS tidak aktif di relay.ashan.my.id | Low | L3 | Risiko SSL-stripping pada kunjungan pertama - key API bisa bocor bila ada penyerang MITM aktif di jaringan yang sama. | Rp 0 langsung; risiko rendah karena TLSv1.3 dan sertifikat valid. Estimasi konservatif Rp 0; agresif: satu insiden key bocor berarti seluruh pool bisa dipakai penyanggan. Label kepastian: estimasi asumsi. | TERBUKTI - SUDAH DIPATCH (header HSTS dari origin, tanpa perlu dashboard Cloudflare) | TERBUKTI ULANG |
 | SEC-06 | Auth gate relay FAIL-OPEN saat API key kosong (open proxy) - ditemukan subagent M4Forge | Critical | L0 | Hacker bisa memakai komputasi LLM milik server tanpa login begitu file kunci hilang - seluruh kredit 1.900 akun pool bisa diuras tanpa dibayar. Skenario gagal-konfigurasi, bukan eksploitasi jarak jauh yang bisa dipicu langsung. | Rp 0 rupiah pada kondisi sekarang (kunci terpasang, kondisi tidak tercapai). Jika terjadi, estimasi sama dengan SEC-01. Label kepastian: belum bisa diestimasi (butuh tarif LLM internal). | Terverifikasi | TERBUKTI ULANG |
 | SEC-07 | Cookie sesi tanpa flag Secure, CORS wildcard, dan OPTIONS melewati auth gate (M4Forge) | High | L1 | Risiko session hijacking dan pembacaan respons lintas domain - kecil karena tidak ada kredensial yang bocor lewat CORS, tapi tetap lapisan pertahanan yang hilang. | Rp 0 langsung. Estimasi konservatif Rp 0; agresif: bila cookie bocor DAN ada endpoint lintas origin, penyanggan bisa menyalahgunakan sesi. Label kepastian: estimasi asumsi. | Terverifikasi | TERBUKTI ULANG |
 | SEC-08 | 281 token OAuth pool nyata tersimpan di folder kerja mock-state (M4Forge) | Critical | L2 | Penyerang yang memperoleh akses ke disk (malware, backup tidak terenkripsi, folder di-share) mendapat 281 akun pool sekaligus - akses root untuk setiap akun yang pernah tersentuh. | Rp 0 rupiah secara langsung (akun-akun milik sendiri). Kerugian sebenarnya adalah risiko radius: 281 akun bisa dipakai penyanggan untuk penyalahgunaan atau melanggar aturan layanan. Tidak bisa diestimasi tanpa data internal biaya penyalahgunaan akun. | Terverifikasi | TERBUKTI ULANG |
@@ -509,7 +509,7 @@ HTTP 502 - sementara container Northflank sendiri balas HTTP 200 di https://http
 - **Batas yang terverifikasi**: Syaratnya tinggi (MITM aktif). TLSv1.3, sertifikat valid 89 hari, tanpa self-signed, tanpa hostname mismatch, tanpa protokol lama - jadi hanya satu lapisan tambahan yang hilang.
 - **Rantai lanjutan**: Rantai: AB-31 (TLS) - tidak ada rantai ke entitlement. Tidak digabung ke angka kerugian.
 - **Konfirmasi owner**: tidak disengaja
-- **Bukti ulang (gate pembuktian)**: TERBUKTI ULANG - tls-check.js live - 2026-12-04 - 3 request - tanpaHSTS=1 terkonfirmasi
+- **Bukti ulang (gate pembuktian)**: TERBUKTI ULANG - tls-check.js live + inspection header respons domain - 2026-12-04 - 3 request - tanpaHSTS=0 - HSTS aktif
 
 **Bukti request**
 
@@ -520,7 +520,7 @@ tls-check.js --base https://relay.ashan.my.id
 **Bukti response**
 
 ~~~
-relay.ashan.my.id | TLSv1.3 | expiry 89 d | self no | HSTS no. ringkasan: host=1 kedaluwarsa=0 selfSigned=0 hostnameMismatch=0 protokolLama=0 tanpaHSTS=1
+Sebelum patch: tanpaHSTS=1. Sesudah patch: tanpaHSTS=0 dengan HSTS max-age=15552000; header live terkonfirmasi di respons domain (Strict-Transport-Security, nosniff, no-referrer, X-Frame-Options DENY).
 ~~~
 
 **Implikasi dampak**: Risiko SSL-stripping pada kunjungan pertama - key API bisa bocor bila ada penyerang MITM aktif di jaringan yang sama.
@@ -529,11 +529,11 @@ relay.ashan.my.id | TLSv1.3 | expiry 89 d | self no | HSTS no. ringkasan: host=1
 
 **Perbaikan**:
 
-- Cloudflare dashboard: SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security -> Enable (max-age 15552000 = 180 hari, includeSubDomains off, nosniff on).
-- Atau via API: PATCH /zones/{zone_id}/settings/security_header dengan value {max_age: 15552000, include_subdomains: false, nosniff: true}.
-- Alternatif ringan: pastikan Always Use HTTPS aktif di zona (redirect HTTP ke HTTPS).
+- Header Strict-Transport-Security dikirim dari ORIGIN relay (bukan dari dashboard Cloudflare): max-age=15552000 (180 hari), plus X-Content-Type-Options nosniff, Referrer-Policy no-referrer, dan X-Frame-Options DENY untuk semua respons.
+- Tuning lewat env POOL_RELAY_HSTS_MAX_AGE (0 mematikan HSTS, default 15552000).
+- Opsional di sisi zona Cloudflare: SSL/TLS -> Edge Certificates -> HSTS dengan max-age yang sama, sebagai lapisan cadangan di edge.
 
-**Verifikasi ulang**: logs/audit-skill/tls.json - TLSv1.3, expiry 89 hari, self-signed=no, hostnameMismatch=0, protokolLama=0, tanpaHSTS=1. BELUM DIPATCH - butuh akses dashboard Cloudflare (tidak ada API token tersimpan di mesin ini, hanya cookie browser session).
+**Verifikasi ulang**: logs/audit-skill/tls.json setelah patch: ringkasan host=1 kedaluwarsa=0 selfSigned=0 hostnameMismatch=0 protokolLama=0 tanpaHSTS=0 dengan HSTS max-age=15552000. Header terverifikasi live di respons domain: Strict-Transport-Security max-age=15552000, X-Content-Type-Options nosniff, Referrer-Policy no-referrer, X-Frame-Options DENY.
 
 ---
 
@@ -700,9 +700,9 @@ Semua baris di bawah berarti belum ada bukti, bukan berarti aman.
 20. **SEC-02** - Usulkan lewat MiniMax Security Center (https://www.minimax.io/security-center/appeal) - draft siap kirim ada di docs/DISCLOSURE-minimax-m4.md.
 21. **SEC-03** - Dua bucket: api 120/menit (POST/PUT/DELETE dan path upstream), static 1200/menit (GET aset), OPTIONS tidak dihitung.
 22. **SEC-03** - Env POOL_RELAY_RATE_API dan POOL_RELAY_RATE_STATIC untuk tuning tanpa edit kode.
-23. **SEC-05** - Cloudflare dashboard: SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security -> Enable (max-age 15552000 = 180 hari, includeSubDomains off, nosniff on).
-24. **SEC-05** - Atau via API: PATCH /zones/{zone_id}/settings/security_header dengan value {max_age: 15552000, include_subdomains: false, nosniff: true}.
-25. **SEC-05** - Alternatif ringan: pastikan Always Use HTTPS aktif di zona (redirect HTTP ke HTTPS).
+23. **SEC-05** - Header Strict-Transport-Security dikirim dari ORIGIN relay (bukan dari dashboard Cloudflare): max-age=15552000 (180 hari), plus X-Content-Type-Options nosniff, Referrer-Policy no-referrer, dan X-Frame-Options DENY untuk semua respons.
+24. **SEC-05** - Tuning lewat env POOL_RELAY_HSTS_MAX_AGE (0 mematikan HSTS, default 15552000).
+25. **SEC-05** - Opsional di sisi zona Cloudflare: SSL/TLS -> Edge Certificates -> HSTS dengan max-age yang sama, sebagai lapisan cadangan di edge.
 
 ## 11. Appendix
 

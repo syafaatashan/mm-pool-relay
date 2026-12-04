@@ -1408,7 +1408,7 @@ Target: https://relay.ashan.my.id | probe: tanpa cookie (L0)
 | SEC-02 | TERBUKTI ULANG | replay body identik pada akun pool berbeda | 2026-12-04 | 24 | Error konsisten; kontrol entitlement tetap aktif |
 | SEC-03 | TERBUKTI ULANG | probe ulang setelah patch | 2026-12-04 | 654 | Tidak ada 429 pada aset statis; limiter API tetap aktif |
 | SEC-04 | TERBUKTI ULANG | reproduksi (matikan relay laptop, domain 502) lalu perbaikan stopTunnel dan verifikasi domain 200 | 2026-12-04 | 6 | Domain stabil; watchdog self-heal 1 detik |
-| SEC-05 | TERBUKTI ULANG | tls-check.js live | 2026-12-04 | 3 | tanpaHSTS=1 terkonfirmasi |
+| SEC-05 | TERBUKTI ULANG | tls-check.js live + inspection header respons domain | 2026-12-04 | 3 | tanpaHSTS=0 - HSTS aktif |
 | SEC-06 | TERBUKTI ULANG | replay: jalankan relay tanpa api-key.txt lalu probe 9 path | 2026-12-04 | 10 | Semua 401 - fail-closed terbukti |
 | SEC-07 | TERBUKTI ULANG | probe header live terhadap domain publik | 2026-12-04 | 9 | 10/10 LULUS |
 | SEC-08 | TERBUKTI ULANG | verifikasi file hilang dari disk + git ls-files check | 2026-12-04 | 2 | Folder .mock-state kosong; repo publik bersih |

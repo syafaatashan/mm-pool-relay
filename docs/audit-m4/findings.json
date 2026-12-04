@@ -187,25 +187,26 @@
       "implication": "Risiko SSL-stripping pada kunjungan pertama - key API bisa bocor bila ada penyerang MITM aktif di jaringan yang sama.",
       "loss": "Rp 0 langsung; risiko rendah karena TLSv1.3 dan sertifikat valid. Estimasi konservatif Rp 0; agresif: satu insiden key bocor berarti seluruh pool bisa dipakai penyanggan. Label kepastian: estimasi asumsi.",
       "fix": [
-        "Cloudflare dashboard: SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security -> Enable (max-age 15552000 = 180 hari, includeSubDomains off, nosniff on).",
-        "Atau via API: PATCH /zones/{zone_id}/settings/security_header dengan value {max_age: 15552000, include_subdomains: false, nosniff: true}.",
-        "Alternatif ringan: pastikan Always Use HTTPS aktif di zona (redirect HTTP ke HTTPS)."
+        "Header Strict-Transport-Security dikirim dari ORIGIN relay (bukan dari dashboard Cloudflare): max-age=15552000 (180 hari), plus X-Content-Type-Options nosniff, Referrer-Policy no-referrer, dan X-Frame-Options DENY untuk semua respons.",
+        "Tuning lewat env POOL_RELAY_HSTS_MAX_AGE (0 mematikan HSTS, default 15552000).",
+        "Opsional di sisi zona Cloudflare: SSL/TLS -> Edge Certificates -> HSTS dengan max-age yang sama, sebagai lapisan cadangan di edge."
       ],
-      "verify": "logs/audit-skill/tls.json - TLSv1.3, expiry 89 hari, self-signed=no, hostnameMismatch=0, protokolLama=0, tanpaHSTS=1. BELUM DIPATCH - butuh akses dashboard Cloudflare (tidak ada API token tersimpan di mesin ini, hanya cookie browser session).",
+      "verify": "logs/audit-skill/tls.json setelah patch: ringkasan host=1 kedaluwarsa=0 selfSigned=0 hostnameMismatch=0 protokolLama=0 tanpaHSTS=0 dengan HSTS max-age=15552000. Header terverifikasi live di respons domain: Strict-Transport-Security max-age=15552000, X-Content-Type-Options nosniff, Referrer-Policy no-referrer, X-Frame-Options DENY.",
       "evidence": {
         "request": "tls-check.js --base https://relay.ashan.my.id",
-        "response": "relay.ashan.my.id | TLSv1.3 | expiry 89 d | self no | HSTS no. ringkasan: host=1 kedaluwarsa=0 selfSigned=0 hostnameMismatch=0 protokolLama=0 tanpaHSTS=1",
+        "response": "Sebelum patch: tanpaHSTS=1. Sesudah patch: tanpaHSTS=0 dengan HSTS max-age=15552000; header live terkonfirmasi di respons domain (Strict-Transport-Security, nosniff, no-referrer, X-Frame-Options DENY).",
         "baseline": "Aspek TLS lain sudah ideal; hanya HSTS yang belum.",
         "impact": "Lapisan tambahan hilang; risiko nyata kecil.",
         "losses": "Rp 0 langsung."
       },
       "proof": {
         "status": "TERBUKTI ULANG",
-        "method": "tls-check.js live",
+        "method": "tls-check.js live + inspection header respons domain",
         "at": "2026-12-04",
         "requests": 3,
-        "result": "tanpaHSTS=1 terkonfirmasi"
-      }
+        "result": "tanpaHSTS=0 - HSTS aktif"
+      },
+      "status": "TERBUKTI - SUDAH DIPATCH (header HSTS dari origin, tanpa perlu dashboard Cloudflare)"
     },
     {
       "id": "SEC-06",

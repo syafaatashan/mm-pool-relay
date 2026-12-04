@@ -18315,10 +18315,10 @@
       "manualSeverity": "Low",
       "proof": {
         "status": "TERBUKTI ULANG",
-        "method": "tls-check.js live",
+        "method": "tls-check.js live + inspection header respons domain",
         "at": "2026-12-04",
         "requests": 3,
-        "result": "tanpaHSTS=1 terkonfirmasi",
+        "result": "tanpaHSTS=0 - HSTS aktif",
         "note": ""
       }
     },

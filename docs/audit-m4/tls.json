@@ -21,7 +21,7 @@
         "issuerCN": "YE2",
         "validFrom": "2026-12-03T04:31:37.000Z",
         "validTo": "2027-03-03T04:31:36.000Z",
-        "daysLeft": 89,
+        "daysLeft": 88,
         "expired": false,
         "selfSigned": false,
         "hostnameMatch": true,
@@ -30,9 +30,9 @@
         "authorizationError": null
       },
       "hsts": {
-        "present": false,
-        "raw": null,
-        "max_age": null,
+        "present": true,
+        "raw": "max-age=15552000",
+        "max_age": 15552000,
         "include_subdomains": false,
         "preload": false,
         "status": 401
@@ -49,6 +49,6 @@
     "selfSigned": 0,
     "hostnameMismatch": 0,
     "weakProtocol": 0,
-    "noHsts": 1
+    "noHsts": 0
   }
 }
