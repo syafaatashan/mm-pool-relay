@@ -623,6 +623,7 @@ const APP_CTX = {
   platformToken: () => platformToken(),
   m4Seed: () => m4Seed(),
   apiMode: async () => apiModeStatus(await resolveApiMode(() => m4Seed())),
+  dedicatedCred: () => { const s = m4Seed(); if (!s || !s.accessToken) return null; return { email: String(s.email || 'seed'), token: s.accessToken, gid: String(s.gid || '') }; },
   m4Ready: () => !!activator.status().activated,
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
