@@ -807,6 +807,34 @@ function ensurePledge(email) {
     creditEngine.pledge(email, Number(a.type1 || 0), Number(a.type2 || 0));
   } catch (e) {}
 }
+// Konversi on-demand: akun yang baru dilayani langsung dikonversi dari type-2-nya
+// (cap per akun, rasio dari rules, masa berlaku ikut batch asal) lalu dibelanjakan.
+async function ensureConverted(email) {
+  if (!email) return null;
+  try {
+    const led = creditService.ledger();
+    const a = (led.accounts || {})[email] || {};
+    let type2 = Number(a.type2 || 0);
+    let type1 = Number(a.type1 || 0);
+    let expire = 0;
+    for (const rr of (Array.isArray(a.type2Rows) ? a.type2Rows : [])) { const e = Number(rr.expire_at_ms || 0); if (e > expire) expire = e; }
+    // Akun belum pernah di-scan -> baca saldo type-2 langsung dari MiniMax.
+    if (type2 <= 0) {
+      const rec = (poolMod.readPoolTokens(DIR) || {})[email] || {};
+      const tok = rec.accessToken;
+      if (tok) {
+        const b = await creditService.balances(email, tok, '');
+        if (b) {
+          type1 = Number(b.type1 || 0);
+          type2 = Number(b.type2 || 0);
+          for (const rr of (Array.isArray(b.type2Rows) ? b.type2Rows : [])) { const e = Number(rr.expire_at_ms || 0); if (e > expire) expire = e; }
+        }
+      }
+    }
+    if (type2 <= 0) return null;
+    return convertLedger.convertOne(email, type1, type2, expire);
+  } catch (e) { return null; }
+}
 function tenantOf(req) {
   try {
     const h = req.headers || {};
@@ -1113,12 +1141,15 @@ async function handleAnthropic(req, res, opts) {
           res.setHeader('x-relay-rule', rlDec.reason);
           if (!body.stream) {
             const ftext = await fr.res.text();
-            try { const fj = JSON.parse(ftext); if (fj && fj.usage) { const um = usageMeter.record({ tenant: tenant, model: fj.model || rlDec.fallbackModel, usage: fj.usage, account: null, source: 'relay-fallback' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens)); } } catch (e) {}
+            try { const fj = JSON.parse(ftext); if (fj && fj.usage) { const um = usageMeter.record({ tenant: tenant, model: fj.model || rlDec.fallbackModel, usage: fj.usage, account: fr.account || null, source: 'relay-fallback' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens));
+              // Saldo type-1 hasil konversi (type-2 -> type-1) terpakai saat M4 dilayani via fallback.
+              try { await ensureConverted(fr.account || ''); const cv = convertLedger.consume(fr.account || '', um.cost); if (cv && cv.from === 'converted') res.setHeader('x-relay-type1-remaining', String(cv.remaining)); } catch (e2) {}
+            } } catch (e) {}
             res.writeHead(fr.res.status, { 'content-type': 'application/json; charset=utf-8' });
             return res.end(ftext);
           }
           await sseStart(res);
-          const fsrc = sniffUsage(fr.res.body, (u) => { try { usageMeter.record({ tenant: tenant, model: rlDec.fallbackModel, usage: u, account: null, source: 'relay-fallback' }); } catch (e) {} });
+          const fsrc = sniffUsage(fr.res.body, (u) => { try { usageMeter.record({ tenant: tenant, model: rlDec.fallbackModel, usage: u, account: fr.account || null, source: 'relay-fallback' }); } catch (e) {} try { const cc = creditEngine.costOf(u); ensureConverted(fr.account || '').then(() => { const cv = convertLedger.consume(fr.account || '', cc.cost); if (cv && cv.from === 'converted') log('type-1 konversi terpakai, sisa ' + cv.remaining); }).catch(() => {}); } catch (e2) {} });
           const rdr = fsrc.getReader(); const dec2 = new TextDecoder();
           for (;;) { const { value, done } = await rdr.read(); if (done) break; res.write(dec2.decode(value, { stream: true })); }
           res.write('data: [DONE]\n\n');
@@ -1159,7 +1190,7 @@ async function handleAnthropic(req, res, opts) {
           const ch = creditEngine.charge(m4Account, jj.usage);
           if (ch) { res.setHeader('x-relay-m4-cost', String(ch.cost)); res.setHeader('x-relay-budget-remaining', String(ch.remaining)); log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); }
           // Saldo type-1 hasil konversi terpakai saat high-cost dilayani.
-          try { const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') res.setHeader('x-relay-type1-remaining', String(cv.remaining)); } catch (e) {}
+          try { await ensureConverted(m4Account); const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') res.setHeader('x-relay-type1-remaining', String(cv.remaining)); } catch (e) {}
         }
       }
     } catch (e) {}
@@ -1167,7 +1198,7 @@ async function handleAnthropic(req, res, opts) {
     return res.end(txt);
   }
   await sseStart(res);
-  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { ensurePledge(m4Account); const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); try { const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') log('type-1 konversi terpakai, sisa ' + cv.remaining); } catch (e2) {} } } catch (e) {} });
+  const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { ensurePledge(m4Account); const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); try { ensureConverted(m4Account).then(() => { const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') log('type-1 konversi terpakai, sisa ' + cv.remaining); }).catch(() => {}); } catch (e2) {} } } catch (e) {} });
   const reader = src.getReader(); const dec = new TextDecoder();
   for (;;) {
     const { value, done } = await reader.read();
@@ -1218,12 +1249,15 @@ async function handleOpenAI(req, res, opts) {
           res.setHeader('x-relay-rule', rlDec.reason);
           if (!body.stream) {
             const ftext = await fr.res.text();
-            try { const fj = JSON.parse(ftext); if (fj && fj.usage) { const um = usageMeter.record({ tenant: tenant, model: fj.model || rlDec.fallbackModel, usage: fj.usage, account: null, source: 'relay-fallback' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens)); } } catch (e) {}
+            try { const fj = JSON.parse(ftext); if (fj && fj.usage) { const um = usageMeter.record({ tenant: tenant, model: fj.model || rlDec.fallbackModel, usage: fj.usage, account: fr.account || null, source: 'relay-fallback' }); res.setHeader('x-relay-usage-cost', String(um.cost)); res.setHeader('x-relay-usage-tokens', String(um.totalTokens));
+              // Saldo type-1 hasil konversi (type-2 -> type-1) terpakai saat M4 dilayani via fallback.
+              try { await ensureConverted(fr.account || ''); const cv = convertLedger.consume(fr.account || '', um.cost); if (cv && cv.from === 'converted') res.setHeader('x-relay-type1-remaining', String(cv.remaining)); } catch (e2) {}
+            } } catch (e) {}
             res.writeHead(fr.res.status, { 'content-type': 'application/json; charset=utf-8' });
             return res.end(ftext);
           }
           await sseStart(res);
-          const fsrc = sniffUsage(fr.res.body, (u) => { try { usageMeter.record({ tenant: tenant, model: rlDec.fallbackModel, usage: u, account: null, source: 'relay-fallback' }); } catch (e) {} });
+          const fsrc = sniffUsage(fr.res.body, (u) => { try { usageMeter.record({ tenant: tenant, model: rlDec.fallbackModel, usage: u, account: fr.account || null, source: 'relay-fallback' }); } catch (e) {} try { const cc = creditEngine.costOf(u); ensureConverted(fr.account || '').then(() => { const cv = convertLedger.consume(fr.account || '', cc.cost); if (cv && cv.from === 'converted') log('type-1 konversi terpakai, sisa ' + cv.remaining); }).catch(() => {}); } catch (e2) {} });
           const rdr = fsrc.getReader(); const dec2 = new TextDecoder();
           for (;;) { const { value, done } = await rdr.read(); if (done) break; res.write(dec2.decode(value, { stream: true })); }
           res.write('data: [DONE]\n\n');
