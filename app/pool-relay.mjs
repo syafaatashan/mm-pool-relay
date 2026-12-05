@@ -622,6 +622,7 @@ const APP_CTX = {
   identity: () => appIdentityInfo(),
   platformToken: () => platformToken(),
   m4Seed: () => m4Seed(),
+  m4Ready: () => !!activator.status().activated,
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
   deviceCred: (k) => deviceCred(k),
