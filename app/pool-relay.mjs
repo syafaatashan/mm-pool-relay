@@ -616,17 +616,18 @@ async function platformToken() {
   if (!tok) log('platform token: tidak ditemukan (browser-account.json / identity-backup.json) -> /__platform degrade ke nol');
   return tok;
 }
+configureBilling({ DIR, rules, m4Seed, refreshEntitled });
 const APP_CTX = {
   log: (m) => log(m),
   fetchUpstream: (u, o) => fetch(u, o),
   identity: () => appIdentityInfo(),
   platformToken: () => platformToken(),
   m4Seed: () => m4Seed(),
-  apiMode: async () => apiModeStatus(await resolveApiMode(() => m4Seed())),
+  apiMode: async () => apiModeStatus(await resolveApiMode(() => apiModeAccount())),
   useMPlan: () => { try { const r = rules.get(); return !!(r && r.apiMode && r.apiMode.useMPlan === true); } catch (e) { return false; } },
   apiModeUpstream: async (p, bodyBuf) => {
     let mode = null;
-    try { mode = await resolveApiMode(() => m4Seed(), {}); } catch (e) { return null; }
+    try { mode = await resolveApiMode(() => apiModeAccount(), {}); } catch (e) { return null; }
     if (!mode || !mode.ready) return null;
     let body = {};
     try { body = bodyBuf ? JSON.parse(bodyBuf.toString('utf8')) : {}; } catch (e) { return null; }
@@ -1064,6 +1065,7 @@ async function m4Candidates() {
 // POST upstream (jalur normal /v1/*) dengan rotasi akun:
 // 401 (token invalid) / 402 (kredit habis) / 403 -> pindah ke akun pool berikutnya.
 import { tryApiMode, apiModeStatus, resolveApiMode, apiUpstream } from './api-mode.mjs';
+import { configureBilling, apiModeAccount } from './billing-account.mjs';
 async function poolUpstream(path, upstreamBody) {
   const apiHit = await tryApiMode(path, upstreamBody, () => m4Seed());
   if (apiHit) return { status: 200, res: apiHit.res, text: '', account: apiHit.account, apiMode: true };
@@ -1780,7 +1782,7 @@ async function handle(req, res) {
   }
   if (p === '/relay/api-mode' && req.method === 'GET') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/api-mode'));
-    const mode = await resolveApiMode(() => m4Seed(), { force: true });
+    const mode = await resolveApiMode(() => apiModeAccount(), { force: true });
     return json(res, 200, Object.assign({ ok: true, enabled: true }, apiModeStatus(mode)));
   }
   if (p === '/relay/models' && req.method === 'GET') {
