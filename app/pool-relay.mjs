@@ -616,7 +616,6 @@ async function platformToken() {
   if (!tok) log('platform token: tidak ditemukan (browser-account.json / identity-backup.json) -> /__platform degrade ke nol');
   return tok;
 }
-configureBilling({ DIR, rules, m4Seed, refreshEntitled });
 const APP_CTX = {
   log: (m) => log(m),
   fetchUpstream: (u, o) => fetch(u, o),
@@ -774,6 +773,7 @@ const activator = createActivator({
 // Semua akun kita diarahkan ke M4 lewat satu akun seed. Aturan ini yang menentukan
 // pemaksaan model, jalur kandidat, fallback, dan "arming" flag kredit Token Plan.
 const rules = createRules({ dir: DIR, log });
+configureBilling({ DIR, rules, m4Seed, refreshEntitled });
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
 // Kredensial akun pool (email|password): env -> file state container -> file laptop.
 const ACCOUNTS_FILE_CANDIDATES = [
