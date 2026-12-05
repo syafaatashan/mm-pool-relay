@@ -301,7 +301,7 @@ export async function handleAppProxy(req, res, url, ctx) {
 
   // FIX 50110 (lanjutan): config app mengunci model default ke MiniMax-M4.
   // Tanpa entitlemen M-Plan, jadikan model fallback (dibayar type-2) sebagai default.
-  if (!seedCred && url.pathname.indexOf(MINIMAX_CLOUD_CONFIG_PATH) !== -1) {
+  if (!m4Ready && url.pathname.indexOf(MINIMAX_CLOUD_CONFIG_PATH) !== -1) {
     try {
       const ctxt = await upstream.text();
       let cj = null;
