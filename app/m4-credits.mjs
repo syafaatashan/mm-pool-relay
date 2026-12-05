@@ -38,6 +38,9 @@ export function createCreditService(opts) {
   const mask = o.mask || ((s) => String(s));
   const readPoolTokens = o.readPoolTokens || (() => ({}));
   const writePoolTokens = o.writePoolTokens || null;
+  // Pemulihan token: kalau refresh_token gagal (single-use / invalid_grant),
+  // panggil login ulang dengan email+password lewat callback ini.
+  const loginAccount = typeof o.loginAccount === 'function' ? o.loginAccount : null;
   const LEDGER = path.join(dir, 'm4-credits.json');
 
   // Target konversi resmi MiniMax. Per 2026-12-04 semuanya 404; daftar ini
@@ -73,8 +76,7 @@ export function createCreditService(opts) {
     const rec = pool[email] || {};
     const exp = Number(rec.expiresAtMs || 0);
     if (rec.accessToken && (!exp || exp - 60000 > Date.now())) return rec.accessToken;
-    if (!rec.refreshToken) return rec.accessToken || null;
-    try {
+    if (rec.refreshToken) try {
       const form = new URLSearchParams({ client_id: 'mcode-public', grant_type: 'refresh_token', refresh_token: rec.refreshToken, scope: 'agent.default', audience: 'agent-backend' }).toString();
       const r = await fetch('https://account.minimax.io/oauth2/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'MiniMax Code/3.1.77' }, body: form });
       const j = await r.json().catch(() => null);
@@ -87,6 +89,21 @@ export function createCreditService(opts) {
         return rec.accessToken;
       }
     } catch (e) {}
+    // Refresh token gagal -> login ulang (butuh email+password).
+    if (loginAccount) {
+      try {
+        const lg = await loginAccount(email);
+        if (lg && lg.accessToken) {
+          rec.accessToken = lg.accessToken;
+          rec.refreshToken = lg.refreshToken || rec.refreshToken || '';
+          rec.expiresAtMs = Number(lg.expiresAtMs || (Date.now() + 43200000));
+          rec.at = Date.now();
+          pool[email] = rec;
+          if (writePoolTokens) writePoolTokens(pool);
+          return rec.accessToken;
+        }
+      } catch (e) {}
+    }
     return rec.accessToken || null;
   }
 

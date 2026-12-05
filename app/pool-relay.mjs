@@ -61,6 +61,13 @@ const poolMod = await imp(path.join('lib', 'local-api', 'pool.mjs'));
 const authMod = await imp(path.join('lib', 'local-api', 'auth.mjs'));
 const upstreamMod = await imp(path.join('lib', 'local-api', 'upstream.mjs'));
 const cloudPool = await import(pathToFileURL(path.join(DIST, 'lib', 'cloud-pool.cjs')).href);
+// Modul OAuth: di bundle container ada di HERE/lib, di mirror laptop ada di DIST/lib.
+const oauthMod = await (async () => {
+  for (const p of [path.join(HERE, 'lib', 'oauth.mjs'), path.join(DIST, 'lib', 'oauth.mjs')]) {
+    try { const m = await import(pathToFileURL(p).href); if (m && m.loginWithPassword) return m; } catch (e) {}
+  }
+  return null;
+})();
 const appProxy = await import(pathToFileURL(path.join(HERE, 'app-proxy.mjs')).href);
 // Lapis gerbang kredit MiniMax (mirror server-side) - semua state REAL dari ledger.
 const gateMod = await import(pathToFileURL(path.join(HERE, 'm4-gate.mjs')).href);
@@ -751,10 +758,35 @@ const activator = createActivator({
 // pemaksaan model, jalur kandidat, fallback, dan "arming" flag kredit Token Plan.
 const rules = createRules({ dir: DIR, log });
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
+// Kredensial akun pool (email|password): env -> file state container -> file laptop.
+const ACCOUNTS_FILE_CANDIDATES = [
+  process.env.MM_ROTATE_ACCOUNTS || '',
+  path.join(DIR, 'accounts.env'),
+  path.join(os.homedir(), 'Desktop', '.env'),
+].filter(Boolean);
+function accountsFile() {
+  for (const f of ACCOUNTS_FILE_CANDIDATES) { try { if (fs.existsSync(f)) return f; } catch (e) {} }
+  return '';
+}
 const creditService = createCreditService({
   dir: DIR, log, mask,
   readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
   writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
+  // Self-healing: token pool mati -> login ulang dengan email+password.
+  loginAccount: async (email) => {
+    if (!oauthMod || !oauthMod.loginWithPassword) return null;
+    const file = accountsFile();
+    if (!file) return null;
+    try {
+      const { accounts } = poolMod.readPoolAccounts(file);
+      const acc = (accounts || []).find((a) => String(a.email).toLowerCase() === String(email).toLowerCase());
+      if (!acc) return null;
+      const r = await oauthMod.loginWithPassword(acc.email, acc.password);
+      if (!r || !r.ok || !r.accessToken) return null;
+      log('login ulang akun ' + String(email).slice(0, 3) + '*** berhasil');
+      return { accessToken: r.accessToken, refreshToken: r.refreshToken || '', expiresAtMs: r.expiresAtMs };
+    } catch (e) { return null; }
+  },
 });
 // FITUR OWNER: konversi type-2 -> type-1-equivalent di pembukuan kita sendiri +
 // rationing per akun + akuntansi biaya M4 per request (harga API resmi MiniMax).
