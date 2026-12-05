@@ -201,6 +201,25 @@ export async function handleAppProxy(req, res, url, ctx) {
   const devCred = devKey ? await ctx.deviceCred(devKey) : null;
   let candidates = [];
   const seedCred = (seed && seed.accessToken) ? { email: String(seed.email || 'seed@m4'), token: seed.accessToken, gid: String(seed.gid || '') } : null;
+  // FIX 50110: tanpa akun seed M-Plan, MiniMax menolak M4 (50110 kuota M-Plan habis).
+  // Turunkan ke model fallback yang dibayar kredit type-2, dengan label jujur di header.
+  const FB_MODEL = (ctx.fallbackModel || process.env.POOL_RELAY_M4_FALLBACK_MODEL || 'MiniMax-M3');
+  let downgraded = false;
+  let bodyOut = bodyBuf;
+  let urlOut = url;
+  if (wantsM4 && !seedCred) {
+    if (bodyBuf) {
+      const bt = bodyBuf.toString('utf8');
+      const bt2 = bt.split('MiniMax-M4').join(FB_MODEL);
+      if (bt2 !== bt) { bodyOut = Buffer.from(bt2, 'utf8'); downgraded = true; }
+    }
+    if ((url.search || '').indexOf('model=MiniMax-M4') !== -1) {
+      const u2 = new URL(url.href);
+      u2.searchParams.set('model', FB_MODEL);
+      urlOut = u2;
+      downgraded = true;
+    }
+  }
   if (seedCred && (wantsM4 || isEntitlement)) {
     // M4 / entitlement -> hanya akun seed (punya M-Plan)
     candidates.push(seedCred);
@@ -224,21 +243,21 @@ export async function handleAppProxy(req, res, url, ctx) {
   for (const cred of candidates) {
     try {
       let h = Object.assign({}, headers, { 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
-      let target = UPSTREAM + url.pathname + url.search;
+      let target = UPSTREAM + urlOut.pathname + urlOut.search;
       if (cred.gid) h['X-Group-Id'] = cred.gid;
       if (cred.webToken) {
         // token web hanya diterima lewat header/query 'token' + signature
-        const rt = retoken(url, cred.token);
-        h = Object.assign({}, h, signHeaders(rt.query, bodyBuf ? bodyBuf.toString('utf8') : ''));
+        const rt = retoken(urlOut, cred.token);
+        h = Object.assign({}, h, signHeaders(rt.query, bodyOut ? bodyOut.toString('utf8') : ''));
         h['token'] = cred.token;
         delete h['authorization'];
         target = UPSTREAM + rt.href;
       } else {
         h['authorization'] = 'Bearer ' + cred.token;
       }
-      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyBuf || undefined });
+      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
-      if (![401, 402, 403].includes(upstream.status)) { usedCred = cred; break; }
+      if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; break; }
       lastErr = upstream.status + (upstream.status === 403 ? ' ownership_denied' : upstream.status === 402 ? ' insufficient_credit' : ' invalid_token');
       try { await upstream.body && upstream.body.cancel(); } catch (e) {}
       upstream = null;
@@ -251,6 +270,11 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
 
   const out = pickHeaders(upstream);
+  if (downgraded) {
+    out['x-relay-fallback'] = '1';
+    out['x-relay-model-requested'] = 'MiniMax-M4';
+    out['x-relay-model-actual'] = FB_MODEL;
+  }
   // 401 dari upstream (mis. endpoint cron yang tidak dimiliki akun pool) bikin app
   // logout. Karena identitas UI dikunci, 401 dinetralkan jadi 200 kosong.
   if (upstream.status === 401) {
