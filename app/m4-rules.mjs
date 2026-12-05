@@ -77,6 +77,14 @@ export function createRules(opts) {
     cache = deepMerge(clone(DEFAULTS), isObj(saved) ? saved : {});
     return cache;
   }
+  // Ganti seluruh rules (bukan merge) -> key yang tidak lagi dipakai bisa dihapus.
+  function replace(patch) {
+    const next = deepMerge(clone(DEFAULTS), isObj(patch) ? patch : {});
+    cache = next;
+    try { fs.writeFileSync(FILE, JSON.stringify(next, null, 2), 'utf8'); } catch (e) {}
+    if (log) log('aturan M4 digantikan: ' + FILE);
+    return next;
+  }
   function save(patch) {
     const next = deepMerge(get(), isObj(patch) ? patch : {});
     cache = next;
@@ -112,5 +120,5 @@ export function createRules(opts) {
       reason: explicit ? ('path:' + String(i.path || '')) : (aliasHit ? ('alias:' + rm) : 'none')
     };
   }
-  return { get: get, save: save, reset: reset, evaluate: evaluate, file: FILE, defaults: clone(DEFAULTS) };
+  return { get: get, save: save, replace: replace, reset: reset, evaluate: evaluate, file: FILE, defaults: clone(DEFAULTS) };
 }

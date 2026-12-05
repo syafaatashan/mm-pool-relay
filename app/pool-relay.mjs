@@ -835,13 +835,30 @@ async function ensureConverted(email) {
     return convertLedger.convertOne(email, type1, type2, expire);
   } catch (e) { return null; }
 }
+// HARDENING: buang key prototype-pollution (__proto__, constructor, prototype).
+function sanitizePatch(obj, depth) {
+  if (obj === null || typeof obj !== 'object') return obj;
+  if (depth > 8) return null;
+  const out = Array.isArray(obj) ? [] : {};
+  for (const k of Object.keys(obj)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const v = obj[k];
+    out[k] = (v && typeof v === 'object') ? sanitizePatch(v, depth + 1) : v;
+  }
+  return out;
+}
 function tenantOf(req) {
   try {
     const h = req.headers || {};
-    const t = h['x-tenant-id'] || h['x-tenant'] || h['x-client-id'];
-    if (t) return String(t).slice(0, 64);
     const k = h['x-api-key'] || (String(h.authorization || '').toLowerCase().startsWith('bearer ') ? String(h.authorization).slice(7) : '');
+    // HARDENING: x-tenant-id hanya dipercaya bila request memakai API key ADMIN relay.
+    // Jika klien bebas menamai tenant sendiri, kuota harian per tenant bisa dirotasi.
+    if (k && API_KEY && String(k) === String(API_KEY)) {
+      const t = h['x-tenant-id'] || h['x-tenant'] || h['x-client-id'];
+      if (t) return 'admin:' + String(t).slice(0, 48);
+    }
     if (k) return 'key:' + crypto.createHash('sha256').update(String(k)).digest('hex').slice(0, 12);
+    if (sessionFromReq(req)) return 'web-shell';
     const ip = (req.socket && req.socket.remoteAddress) || 'lokal';
     return 'ip:' + String(ip);
   } catch (e) { return 'unknown'; }
@@ -1406,6 +1423,7 @@ async function handle(req, res) {
     cors(res);
     const html = fs.readFileSync(path.join(HERE, 'web', 'index.html'), 'utf8')
       .replace(/__OPEN_MODE__/g, OPEN_MODE ? 'true' : 'false');
+    try { issueSession(res); } catch (e) {}
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
@@ -1413,6 +1431,8 @@ async function handle(req, res) {
 
   // Status: akun pool yang dipakai app-proxy + sisa kreditnya (disamarkan).
   if (p === '/app-status') {
+    // HARDENING: detail status hanya untuk terotorisasi; anonim dapat ringkasan minimal.
+    if (!hasKey(req, url)) return json(res, 200, { ok: true, service: 'pool-relay', openMode: OPEN_MODE });
     const a = await appCred();
     const ident = await appIdentityInfo();
     const left = a ? await liveCredit(a.email, a.token) : null;
@@ -1546,8 +1566,12 @@ async function handle(req, res) {
     if (req.method === 'POST') {
       if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk mengubah /m4/rules'));
       const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
-      const next = rules.save(b && typeof b === 'object' && !Array.isArray(b) ? b : {});
-      log('aturan M4 diperbarui');
+      // HARDENING: buang key prototype-pollution di semua level.
+      const patch = sanitizePatch(b && typeof b === 'object' && !Array.isArray(b) ? b : {}, 0);
+      const replace = !!(patch && patch.__replace);
+      if (replace) delete patch.__replace;
+      const next = replace ? rules.replace(patch) : rules.save(patch);
+      log('aturan M4 diperbarui (replace=' + replace + ')');
       return json(res, 200, { ok: true, rules: next, file: rules.file });
     }
     const seed = await m4Seed();
@@ -1757,6 +1781,13 @@ async function handle(req, res) {
     return json(res, 200, { ok: checks.some((c) => c.ok), key: 'accepted', m4Ready: !!st.activated, checks: checks });
   }
 
+  // ---- HARDENING 2026-12-05 (hasil pen-test): jalur yang menghabiskan kredit WAJIB
+  // API key relay atau cookie sesi relay. Tanpa ini siapa pun di internet memakai
+  // kredit pool milik owner (open proxy). Web shell tetap jalan: cookie sesi.
+  if ((p === '/v1/messages' || p === '/v1/chat/completions' || p === '/m4/messages' || p === '/m4/chat/completions' || p.indexOf('/api/agent/') === 0) && !hasKey(req, url)) {
+    return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
+  }
+
   // ---- Anthropic-compatible (LLM endpoint, streaming) ----
   if (p === '/v1/messages' && req.method === 'POST') return handleAnthropic(req, res, {});
   // ---- jalur M4: model dari klien DITIMPA jadi MiniMax-M4 ----
@@ -1935,10 +1966,13 @@ async function handle(req, res) {
     let isPlatformPrefixed = false;
     if (gp.startsWith('/__platform/')) { gp = gp.slice('/__platform'.length); isPlatformPrefixed = true; }
     if (gp === '/backend/account/token_plan_credit' && req.method === 'GET') {
+      // HARDENING: ledger kredit tidak boleh bocor ke anonim.
+      if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk membaca ledger kredit'));
       const g = creditGate();
       return json(res, 200, g.tokenPlanCredit());
     }
     if (gp === '/minimax-cloud/api/v1/credit/details' && req.method === 'GET') {
+      if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk membaca ledger kredit'));
       const g = creditGate();
       const q = new URL(req.url, 'http://x').searchParams;
       const body = await g.creditDetails(q.get('credit_type'), q.get('page_number'), q.get('page_size'), seedBatches);
@@ -1948,6 +1982,9 @@ async function handle(req, res) {
   }
 
   // Semua path lain -> APP ASLI https://agent.minimax.io (Jalur Pool: identitas dikunci, kredit dari pool).
+  // HARDENING: browser shell harus punya cookie sesi supaya query kredit via /__platform
+  // (platform.minimax.io) tetap terotorisasi tanpa menyuntik API key ke halaman.
+  if (String(req.headers.accept || '').includes('text/html')) { try { issueSession(res); } catch (e) {} }
   return appProxy.handleAppProxy(req, res, url, APP_CTX);
 }
 
