@@ -773,7 +773,7 @@ const activator = createActivator({
 // Semua akun kita diarahkan ke M4 lewat satu akun seed. Aturan ini yang menentukan
 // pemaksaan model, jalur kandidat, fallback, dan "arming" flag kredit Token Plan.
 const rules = createRules({ dir: DIR, log });
-configureBilling({ DIR, rules, m4Seed, refreshEntitled });
+configureBilling({ DIR, rules, m4Seed, readPoolTokens: () => (poolMod.readPoolTokens(DIR) || {}) });
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
 // Kredensial akun pool (email|password): env -> file state container -> file laptop.
 const ACCOUNTS_FILE_CANDIDATES = [
