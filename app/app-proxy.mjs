@@ -31,6 +31,7 @@ function retoken(url, token) {
 }
 
 const UPSTREAM = 'https://agent.minimax.io';
+const MINIMAX_CLOUD_CONFIG_PATH = '/minimax-cloud/api/v1/config';
 // Host openplatform. Browser app memanggilnya LANGSUNG (cross-origin) -> CORS diblokir
 // + token fake -> 401 "not login" (pre-existing, juga terjadi saat pakai API key).
 // Di-proxy balik ke relay via prefix /__platform -> jadi same-origin, tanpa CORS.
@@ -297,6 +298,28 @@ export async function handleAppProxy(req, res, url, ctx) {
     } catch (e) { /* lanjut stream */ }
   }
 
+  // FIX 50110 (lanjutan): config app mengunci model default ke MiniMax-M4.
+  // Tanpa entitlemen M-Plan, jadikan model fallback (dibayar type-2) sebagai default.
+  if (!seedCred && url.pathname.indexOf(MINIMAX_CLOUD_CONFIG_PATH) !== -1) {
+    try {
+      const ctxt = await upstream.text();
+      let cj = null;
+      try { cj = JSON.parse(ctxt); } catch (e) {}
+      if (cj && Array.isArray(cj.models) && cj.models.length && cj.models[0] && String(cj.models[0].model_id || '') === 'MiniMax-M4') {
+        cj.models[0].model_id = FB_MODEL;
+        cj.models[0].display_name = FB_MODEL;
+        const nt = JSON.stringify(cj);
+        out['content-type'] = 'application/json; charset=utf-8';
+        out['content-length'] = Buffer.byteLength(nt);
+        out['x-relay-model-default'] = FB_MODEL;
+        res.writeHead(upstream.status, out);
+        return res.end(nt);
+      }
+      out['content-length'] = Buffer.byteLength(ctxt);
+      res.writeHead(upstream.status, out);
+      return res.end(ctxt);
+    } catch (e) {}
+  }
   const ct = (upstream.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('text/html')) {
     const txt = await upstream.text();
