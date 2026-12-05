@@ -18,6 +18,7 @@
 //
 // CATATAN: tidak mengubah file app.asar; murni proses terpisah.
 import http from 'node:http';
+import { inspectRequest, recordFindings, securitySnapshot } from './relay-security.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1357,6 +1358,11 @@ async function handleOpenAI(req, res, opts) {
 async function handle(req, res) {
   const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
   const p = url.pathname;
+  // SECURITY: deteksi injeksi akses (observabilitas saja, alur request tidak berubah).
+  try {
+    const probe = inspectRequest({ method: req.method, path: p, query: url.search || '', headers: req.headers || {} });
+    if (probe.length) recordFindings(probe, { path: p, method: req.method });
+  } catch (e) {}
 
   // OPTIONS: hanya path publik yang boleh 204. Path lain ikut gate auth,
   // supaya OPTIONS tidak jadi oracle enumerasi path (F-07).
@@ -1719,6 +1725,10 @@ async function handle(req, res) {
   }
 
   // ---- LAPIS GERBANG: ringkasan gate untuk operator ----
+  if (p === '/relay/security' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/security'));
+    return json(res, 200, Object.assign({ ok: true }, securitySnapshot()));
+  }
   if (p === '/relay/gate' && req.method === 'GET') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/gate'));
     const g = creditGate();
