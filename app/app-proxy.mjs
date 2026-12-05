@@ -222,7 +222,8 @@ export async function handleAppProxy(req, res, url, ctx) {
       downgraded = true;
     }
   }
-  if (seedCred && (isEntitlement || (wantsM4 && m4Ready))) {
+  const useMPlan = ctx.useMPlan ? await ctx.useMPlan() : false;
+  if (seedCred && (isEntitlement || (wantsM4 && m4Ready && useMPlan))) {
     // M4 / entitlement -> hanya akun seed (punya M-Plan)
     candidates.push(seedCred);
   } else if (sid) {
@@ -267,6 +268,12 @@ export async function handleAppProxy(req, res, url, ctx) {
         target = UPSTREAM + rt.href;
       } else {
         h['authorization'] = 'Bearer ' + cred.token;
+      }
+      // Jalur MiniMax API (bukan M-Plan): kunci sk-cp akun dedicated, host api.minimax.io.
+      // Body ASLI (bodyBuf) dipakai supaya model tetap M4 saat dilayani via API.
+      if (wantsM4 && ctx.apiModeUpstream) {
+        const apiRes = await ctx.apiModeUpstream(url.pathname + url.search, bodyBuf);
+        if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid

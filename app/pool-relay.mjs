@@ -623,6 +623,18 @@ const APP_CTX = {
   platformToken: () => platformToken(),
   m4Seed: () => m4Seed(),
   apiMode: async () => apiModeStatus(await resolveApiMode(() => m4Seed())),
+  useMPlan: () => { try { const r = rules.get(); return !!(r && r.apiMode && r.apiMode.useMPlan === true); } catch (e) { return false; } },
+  apiModeUpstream: async (p, bodyBuf) => {
+    let mode = null;
+    try { mode = await resolveApiMode(() => m4Seed(), {}); } catch (e) { return null; }
+    if (!mode || !mode.ready) return null;
+    let body = {};
+    try { body = bodyBuf ? JSON.parse(bodyBuf.toString('utf8')) : {}; } catch (e) { return null; }
+    const kind = String(p || ' ').indexOf('chat/completions') !== -1 ? 'openai' : 'anthropic';
+    const r = await apiUpstream(mode, body, kind);
+    if (r.status !== 200) return null;
+    return new Response(r.text, { status: 200, headers: { 'content-type': 'application/json' } });
+  },
   dedicatedCred: () => { const s = m4Seed(); if (!s || !s.accessToken) return null; return { email: String(s.email || 'seed'), token: s.accessToken, gid: String(s.gid || '') }; },
   m4Ready: () => !!activator.status().activated,
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
@@ -1051,7 +1063,7 @@ async function m4Candidates() {
 }
 // POST upstream (jalur normal /v1/*) dengan rotasi akun:
 // 401 (token invalid) / 402 (kredit habis) / 403 -> pindah ke akun pool berikutnya.
-import { tryApiMode, apiModeStatus, resolveApiMode } from './api-mode.mjs';
+import { tryApiMode, apiModeStatus, resolveApiMode, apiUpstream } from './api-mode.mjs';
 async function poolUpstream(path, upstreamBody) {
   const apiHit = await tryApiMode(path, upstreamBody, () => m4Seed());
   if (apiHit) return { status: 200, res: apiHit.res, text: '', account: apiHit.account, apiMode: true };
