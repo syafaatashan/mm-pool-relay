@@ -100,6 +100,15 @@ export function createCreditService(opts) {
     const out = { email: mask(email), type1: 0, type2: 0, type2Records: 0, cash: 0, voucher: 0, credit: 0, available: 0, at: Date.now(), error: null };
     const tpc = J((await hit(PLATFORM, 'GET', '/backend/account/token_plan_credit', null, token, gid)).txt);
     if (tpc) { out.type1 = Number(tpc.total_credits || 0); out.cf = !!tpc.enable_credit_first_for_high_cost; out.fb = !!tpc.token_plan_credit_fallback_enabled; }
+    // WAJIB: cf/fb harus ON SEBELUM membaca detail kredit. Kalau keduanya OFF,
+    // MiniMax tidak mengembalikan detail kredit sama sekali -> type2 = 0 palsu
+    // (terbukti di container relay: 80 akun hasil scan type2=0, cf=false, fb=false).
+    if (!out.cf || !out.fb) {
+      await hit(PLATFORM, 'PUT', '/backend/account/token_plan_credit/credit_first_for_high_cost', { enabled: true }, token, gid);
+      await hit(PLATFORM, 'PUT', '/backend/account/token_plan_credit/fallback', { enabled: true }, token, gid);
+      out.cf = true; out.fb = true;
+      out.armed = true;
+    }
     // Baris batch ASLI (granted_at_ms + expire_at_ms) disimpan supaya gerbang relay
     // bisa menyajikan ledger dengan masa berlaku yang jujur.
     const rowOf = (d) => ({
