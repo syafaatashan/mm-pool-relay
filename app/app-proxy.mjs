@@ -191,6 +191,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   // kredit type-2 tapi TIDAK punya M-Plan -> 402 insufficient_balance.
   // Tanpa seed, request tetap jalan ke pool (perilaku lama).
   const seed = (ctx.m4Seed ? await ctx.m4Seed() : null) || null;
+  const m4Ready = !!(ctx.m4Ready && ctx.m4Ready());
   const bodyText = bodyBuf ? bodyBuf.toString('utf8') : '';
   const wantsM4 = /"model"\s*:\s*"MiniMax-M4"/i.test(bodyText) || /model=MiniMax-M4/i.test(url.search);
   const isEntitlement = url.pathname === '/matrix/api/v1/commerce/get_membership_info';
@@ -208,7 +209,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   let downgraded = false;
   let bodyOut = bodyBuf;
   let urlOut = url;
-  if (wantsM4 && !seedCred) {
+  if (wantsM4 && !m4Ready) {
     if (bodyBuf) {
       const bt = bodyBuf.toString('utf8');
       const bt2 = bt.split('MiniMax-M4').join(FB_MODEL);
@@ -221,7 +222,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       downgraded = true;
     }
   }
-  if (seedCred && (wantsM4 || isEntitlement)) {
+  if (seedCred && (isEntitlement || (wantsM4 && m4Ready))) {
     // M4 / entitlement -> hanya akun seed (punya M-Plan)
     candidates.push(seedCred);
   } else if (sid) {
