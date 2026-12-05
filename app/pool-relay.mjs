@@ -622,6 +622,7 @@ const APP_CTX = {
   identity: () => appIdentityInfo(),
   platformToken: () => platformToken(),
   m4Seed: () => m4Seed(),
+  apiMode: async () => apiModeStatus(await resolveApiMode(() => m4Seed())),
   m4Ready: () => !!activator.status().activated,
   poolCred: async () => { const c = await poolCred({ rotate: true }); return c ? { email: c.email, token: c.token } : null; },
   candidateCreds: (n) => candidateCreds(n),
@@ -1049,7 +1050,10 @@ async function m4Candidates() {
 }
 // POST upstream (jalur normal /v1/*) dengan rotasi akun:
 // 401 (token invalid) / 402 (kredit habis) / 403 -> pindah ke akun pool berikutnya.
+import { tryApiMode, apiModeStatus, resolveApiMode } from './api-mode.mjs';
 async function poolUpstream(path, upstreamBody) {
+  const apiHit = await tryApiMode(path, upstreamBody, () => m4Seed());
+  if (apiHit) return { status: 200, res: apiHit.res, text: '', account: apiHit.account, apiMode: true };
   const lim = Number(process.env.POOL_RELAY_LLM_TRY || 3);
   const text = JSON.stringify(upstreamBody);
   let last = null;
@@ -1760,6 +1764,11 @@ async function handle(req, res) {
       m4: { ready: !!st.activated, activated: st.activated, accountsWithMPlan: st.accountsWithMPlan, pinned: st.pinned ? st.pinned.email : null, creditBacked: m4CreditBacked() },
       rules: rl
     });
+  }
+  if (p === '/relay/api-mode' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/api-mode'));
+    const mode = await resolveApiMode(() => m4Seed(), { force: true });
+    return json(res, 200, Object.assign({ ok: true, enabled: true }, apiModeStatus(mode)));
   }
   if (p === '/relay/models' && req.method === 'GET') {
     const st = activator.status();

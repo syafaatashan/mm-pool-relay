@@ -226,11 +226,22 @@ export async function handleAppProxy(req, res, url, ctx) {
     // M4 / entitlement -> hanya akun seed (punya M-Plan)
     candidates.push(seedCred);
   } else if (sid) {
+    // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
+    // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
     const owner = await ctx.ownerCred(sid);
-    if (owner) candidates.push(owner);
-    if (devCred) candidates.push(devCred);
-    candidates.push(...(await ctx.candidateCreds(3)));
+    if (owner) {
+      candidates.push(owner);
+    } else if (ctx.pinSessions && ctx.pinSessions()) {
+      const d = await ctx.dedicatedCred();
+      if (d) candidates.push(d);
+    } else {
+      if (devCred) candidates.push(devCred);
+      candidates.push(...(await ctx.candidateCreds(3)));
+    }
   } else {
+    // Sesi baru: akun dedicated dulu -> kredit type-1 terkumpul di satu akun.
+    const d = await ctx.dedicatedCred();
+    if (d) candidates.push(d);
     if (devCred) candidates.push(devCred);
     const c = await ctx.poolCred();
     if (c) candidates.push(c);
