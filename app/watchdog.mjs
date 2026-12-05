@@ -33,7 +33,7 @@ function publish() {
 // Tunnel laptop adalah SATU-SATUNYA konektor di laptop untuk named tunnel yang
 // SAMA dengan yang dipakai container Northflank. Kalau relay laptop mati tapi
 // cloudflared tetap hidup, Cloudflare tetap mengarahkan traffic ke connector itu
-// -> 502 untuk SELURUH domain, даже padahal primary Northflank sehat.
+// -> 502 untuk SELURUH domain, padahal primary Northflank sehat.
 // Jadi: relay tidak sehat = tunnel DIMATIKAN (primary Northflank tetap melayani).
 function stopTunnel(reason) {
   let pid = 0;

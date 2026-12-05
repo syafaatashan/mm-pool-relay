@@ -4,7 +4,7 @@
 //   - MiniMax TIDAK punya endpoint konversi type-2 -> type-1 (45 kombinasi, 3 host, semua 404).
 //   - type-2 (check-in 400/hari) hanya membayar M3.1-Flash; M4 menuntut type-1 atau M-Plan.
 //   - type-1 lahir dari: pembelian paket kredit, gift card, kode promo, atau saldo akun
-//     (use_balance=true => checkout $0 tanpa付 pay).
+//     (use_balance=true => checkout $0 tanpa bayar).
 //
 // Modul ini karena itu:
 //   1) menyimpan LEDGER per akun: type1 / type2 / cash / voucher / credit

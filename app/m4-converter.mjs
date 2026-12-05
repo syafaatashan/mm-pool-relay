@@ -139,7 +139,7 @@ async function runCycle(opts) {
   // (3) convert (type-2 -> type-1): endpoint resmi, order $0, probe creditCount
   const conv = await creditService.convertBatch(picked.length, null);
   report.converted = conv.map((r) => ({ email: r.email, ok: r.ok, mode: r.mode, type1: r.after && r.after.type1, type2: r.after && r.after.type2, steps: r.steps.length }));
-  // (3b) probe creditCount pada satu akun (在前 akun hasil claim)
+  // (3b) probe creditCount pada satu akun (pada akun hasil claim)
   if (picked.length) {
     const email = picked[0];
     const tok = await freshToken(email);
