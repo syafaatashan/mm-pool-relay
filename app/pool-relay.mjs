@@ -1253,6 +1253,8 @@ async function m4Upstream(path, upstreamBody, candidates) {
       log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;
     }
+    const ct0 = String(res.headers.get('content-type') || '').toLowerCase();
+    const isTextual0 = ct0.indexOf('json') !== -1 || ct0.indexOf('text/') !== -1 || ct0.indexOf('event-stream') !== -1;
     // Error kredit di body 200 (base_resp 1008 / "insufficient balance") -> ganti akun.
     if (res.status === 200 && !upstreamBody.stream && isTextual0) {
       try {
