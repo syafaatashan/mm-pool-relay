@@ -229,6 +229,20 @@ export function createCheckinService(opts) {
     if (pendingWrites >= 10) flushTokens();
     return c.accessToken;
   }
+  // Akun identitas UI & seed DILARANG disentuh sweep:
+  // refresh token-nya single-use -> race dengan login relay bikin kredensial identitas mati,
+  // akibatnya project/agent list kosong (jatuh ke akun pool lain).
+  function protectedEmails() {
+    const out = new Set();
+    for (const f of ['app-proxy-account.json', 'm4-seed.json']) {
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+        const em = j && (j.email || (j.records && Object.values(j.records)[0] && Object.values(j.records)[0].email));
+        if (em) out.add(String(em));
+      } catch (e) {}
+    }
+    return out;
+  }
   function pendingCount(day) {
     let n = 0;
     const pool = readPool() || {};
@@ -246,7 +260,8 @@ export function createCheckinService(opts) {
     const started = Date.now();
     const pool = readPool() || {};
     const accMap = await loadAccounts();
-    const emailSet = new Set(Object.keys(pool).filter((e) => pool[e] && (pool[e].accessToken || pool[e].refreshToken)));
+    const protectedE = protectedEmails();
+    const emailSet = new Set(Object.keys(pool).filter((e) => pool[e] && (pool[e].accessToken || pool[e].refreshToken) && !protectedE.has(e)));
     for (const em of accMap.keys()) emailSet.add(em);
     const all = Array.from(emailSet);
     const force = !!o.force;
