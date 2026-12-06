@@ -274,6 +274,12 @@ export function createCheckinService(opts) {
       for (;;) {
         const i = idx++;
         if (i >= todo.length) return;
+        // Busy guard: relay sedang melayani request user -> sweep mundur (anti 502 dari Cloudflare).
+        for (let w = 0; w < 15; w++) {
+          const busy = typeof opts.busy === 'function' ? Number(opts.busy() || 0) : 0;
+          if (!busy || busy <= 1) break;
+          await sleep(1000);
+        }
         const email = todo[i];
         const row = { email: maskEmail(email), at: Date.now() };
         try {

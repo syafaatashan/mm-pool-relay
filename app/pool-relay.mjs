@@ -832,7 +832,8 @@ const checkin = createCheckinService({
   log: (m) => log(m),
   mask: (e) => mask(e),
   readPoolTokens: () => poolTokens() || {},
-  writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m)
+  writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
+  busy: () => INFLIGHT
 });
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
 // Kredensial akun pool (email|password): env -> file state container -> file laptop.
@@ -2112,7 +2113,10 @@ async function handle(req, res) {
   return appProxy.handleAppProxy(req, res, url, APP_CTX);
 }
 
+// Counter request yang sedang dilayani -> sweep check-in mundur saat relay sibuk.
+let INFLIGHT = 0;
 const server = http.createServer((req, res) => {
+  INFLIGHT++;
   // Header keamanan yang berlaku untuk SEMUA respons (ditambahkan di origin,
   // jadi tidak perlu akses dashboard Cloudflare untuk mengaktifkan HSTS).
   const hstsMaxAge = Number(process.env.POOL_RELAY_HSTS_MAX_AGE || 15552000); // 180 hari
@@ -2125,7 +2129,7 @@ const server = http.createServer((req, res) => {
     log('ERROR ' + msg);
     if (!res.headersSent) json(res, 500, { error: { message: msg } });
     else { try { res.end(); } catch (e2) {} }
-  });
+  }).finally(() => { try { INFLIGHT--; } catch (e3) {} });
 });
 server.listen(PORT, HOST, () => {
   log('pool-relay listen di http://' + HOST + ':' + PORT);
