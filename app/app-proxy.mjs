@@ -247,6 +247,34 @@ function refreshShell(ctx, ident, pathname, key) {
 }
 export async function handleAppProxy(req, res, url, ctx) {
   const ident = await getIdentity(ctx);
+  const method0 = req.method;
+  // ---- ENDPOINT EVENTS (SSE realtime): tangani PALING AWAL ( sebelum bangun kandidat),
+  // supaya tidak macet di refresh token dan Cloudflare tidak timeout (524).
+  if (method0 === 'GET' && /\/minimax-cloud\/api\/v1\/events/.test(url.pathname)) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
+    try { res.flushHeaders(); } catch (e) {}
+    (async () => {
+      let beat = null;
+      try {
+        const ucE = ctx.userCred ? await ctx.userCred() : null;
+        const credE = ucE ? ucE : await ctx.poolCred();
+        if (!credE) { try { res.end(); } catch (e) {} return; }
+        const upE = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { accept: 'text/event-stream', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.0.0 Safari/537.36', authorization: 'Bearer ' + credE.token } });
+        beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) {} }, 20000);
+        if (upE.body) {
+          const reader = upE.body.getReader();
+          for (;;) {
+            const r = await reader.read();
+            if (r.done) break;
+            try { res.write(Buffer.from(r.value)); } catch (e) { break; }
+          }
+        }
+      } catch (e) {}
+      if (beat) clearInterval(beat);
+      try { res.end(); } catch (e) {}
+    })();
+    return;
+  }
   const t0 = Date.now();
   const ae0 = String(req.headers['accept-encoding'] || '').toLowerCase();
   const navHtml = req.method === 'GET' && String(req.headers.accept || '').toLowerCase().indexOf('text/html') !== -1;
@@ -473,37 +501,7 @@ export async function handleAppProxy(req, res, url, ctx) {
           target = UPSTREAM + u2.pathname + u2.search;
         } catch (e) {}
       }
-      // ---- ENDPOINT EVENTS (SSE realtime) ----
-  // Upstream menahan koneksi tanpa mengirim header -> Cloudflare timeout (524).
-  // Solusi: header 200 + text/event-stream dikirim ke klien DULUAN, lalu isi
-  // upstream dialirkan di background + keepalive. Jadi 200 langsung ke browser.
-  if (method === 'GET' && /\/minimax-cloud\/api\/v1\/events/.test(url.pathname)) {
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
-    try { res.flushHeaders(); } catch (e) {}
-    (async () => {
-      let beat = null;
-      try {
-        const ucE = ctx.userCred ? await ctx.userCred() : null;
-        const credE = ucE ? ucE : await ctx.poolCred();
-        if (!credE) { try { res.end(); } catch (e) {} return; }
-        const upE = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { accept: 'text/event-stream', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.0.0 Safari/537.36', authorization: 'Bearer ' + credE.token } });
-        beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) {} }, 20000);
-        if (upE.body) {
-          const reader = upE.body.getReader();
-          for (;;) {
-            const r = await reader.read();
-            if (r.done) break;
-            try { res.write(Buffer.from(r.value)); } catch (e) { break; }
-          }
-        }
-      } catch (e) {}
-      if (beat) clearInterval(beat);
-      try { res.end(); } catch (e) {}
-    })();
-    return;
-  }
-
-  // Jalur MiniMax API (bukan M-Plan): kunci sk-cp akun dedicated, host api.minimax.io.
+      // Jalur MiniMax API (bukan M-Plan): kunci sk-cp akun dedicated, host api.minimax.io.
       // Body ASLI (bodyBuf) dipakai supaya model tetap M4 saat dilayani via API.
       if (wantsM4 && !userCred && ctx.apiModeUpstream) {
         const apiRes = await ctx.apiModeUpstream(url.pathname + url.search, bodyBuf);
