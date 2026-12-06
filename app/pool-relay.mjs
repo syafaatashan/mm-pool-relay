@@ -591,15 +591,20 @@ async function mergeTree() {
   results.forEach((arr, idx) => {
     const owner = creds[idx] && creds[idx].email;
     for (const s of arr) {
-      const id = String(((s || {}).session || {}).session_id || ((s || {}).session || {}).id || '');
+      const sess = (s || {}).session || {};
+      const id = String(sess.session_id || sess.id || '');
       if (!id) continue;
       if (owner && sessionOwners[id] !== owner) { sessionOwners[id] = owner; ownerChanged = true; }
+      // agent_name = id agent pada sesi ini -> peta agent->akun pemilik,
+      // dipakai saat agent/get & pembuatan sesi supaya akunnya sama.
+      const an = String(sess.agent_name || '');
+      if (owner && an && agentOwners[an] !== owner) { agentOwners[an] = owner; ownerChanged = true; }
       if (seen.has(id)) continue;
       seen.add(id);
       sessions.push(s);
     }
   });
-  if (ownerChanged) saveSessionOwners();
+  if (ownerChanged) { saveSessionOwners(); saveAgentOwners(); }
   treeCache = { at: Date.now(), sessions };
   log('merge tree: ' + sessions.length + ' task dari ' + creds.length + ' akun pool');
   return sessions;
