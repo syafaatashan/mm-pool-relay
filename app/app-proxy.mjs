@@ -261,8 +261,11 @@ export async function handleAppProxy(req, res, url, ctx) {
         const ucE = ctx.userCred ? await ctx.userCred() : null;
         const credE = ucE ? ucE : await ctx.poolCred();
         if (!credE) { try { res.end(); } catch (e) {} return; }
-        const upE = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { accept: 'text/event-stream', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.0.0 Safari/537.36', authorization: 'Bearer ' + credE.token } });
-        beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) {} }, 20000);
+        // Beat SEBELUM panggil upstream: kalau upstream menggantung, stream tetap hidup (anti 524).
+        beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) {} }, 15000);
+        let evUrl = url.pathname + url.search;
+        try { const uE = new URL(url.href); uE.searchParams.delete('token'); evUrl = uE.pathname + uE.search; } catch (e) {}
+        const upE = await ctx.fetchUpstream(UPSTREAM + evUrl, { method: 'GET', headers: { accept: 'text/event-stream', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.0.0 Safari/537.36', authorization: 'Bearer ' + credE.token } });
         if (upE.body) {
           const reader = upE.body.getReader();
           for (;;) {
