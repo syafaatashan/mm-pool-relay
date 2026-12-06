@@ -489,7 +489,9 @@ export async function handleAppProxy(req, res, url, ctx) {
         // Binary (gambar/font/video) TIDAK boleh di-buffer: konversi UTF-8 merusak PNG (0x89 -> U+FFFD).
         const ctype0 = String(upstream.headers.get('content-type') || '').toLowerCase();
         const isTextual = ctype0.indexOf('json') !== -1 || ctype0.indexOf('text/') !== -1 || ctype0.indexOf('event-stream') !== -1 || ctype0.indexOf('xml') !== -1 || ctype0.indexOf('javascript') !== -1;
-        if (isTextual && isStreamBody) {
+        // SSE (text/event-stream) = stream panjang: jangan buffer, cukup peek 1 chunk.
+        const isSse = ctype0.indexOf('event-stream') !== -1;
+        if (isTextual && (isStreamBody || isSse)) {
           const fc = await peekStream(upstream);
           if (isCreditErrorText(fc.head)) { creditErr = true; try { await fc.body.cancel(); } catch (e) {} }
           else upstream = new Response(fc.body, { status: 200, headers: upstream.headers });
