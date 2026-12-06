@@ -282,6 +282,9 @@ export async function handleAppProxy(req, res, url, ctx) {
   // Jalur agent/sesi: agent id milik satu akun -> daftar agent & pembuatan sesi HARUS akun sama.
   const agentFlow = /^\/minimax-cloud\/api\/v1\/agent(\/|$)/.test(url.pathname) || /^\/minimax-cloud\/api\/v1\/session$/.test(url.pathname);
   const agentId = agentFlow ? agentIdOf(url, bodyBuf) : null;
+  // Jalur project: daftar project & isi project HARUS dari akun yang sama,
+  // kalau tidak history project kosong (project milik akun lain).
+  const projectFlow = /\/project(\/|$)/.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname);
   // Cache soft-ok: kalau upstream masih error, layani dari cache (tanpa panggil upstream).
   const softSpec = APP_SOFT_PATHS[url.pathname];
   if (softSpec) {
@@ -347,7 +350,7 @@ export async function handleAppProxy(req, res, url, ctx) {
     // Sesi baru: akun dedicated dulu -> kredit type-1 terkumpul di satu akun.
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
     if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
-    if (agentFlow) {
+    if (agentFlow || projectFlow) {
       // 1) Kalau agent id sudah punya pemilik known -> pakai akun itu (konsisten).
       const knownOwner = agentId && ctx.agentOwner ? await ctx.agentOwner(agentId) : null;
       if (knownOwner && ctx.credForEmail) {
@@ -402,7 +405,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
       // Jalur agent: error bisnis (base_resp != 0) -> coba akun berikutnya,
       // karena daftar agent harus dari akun yang benar-benar punya agent itu.
-      if (agentFlow && upstream.status === 200) {
+      if ((agentFlow || projectFlow) && upstream.status === 200) {
         try {
           const txt = await upstream.text();
           let bizOk = true;
