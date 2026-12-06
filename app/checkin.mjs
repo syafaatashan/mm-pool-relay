@@ -148,12 +148,23 @@ export function createCheckinService(opts) {
   const cfg = {
     enabled: String(process.env.POOL_RELAY_CHECKIN || '1') !== '0',
     intervalMs: Number(process.env.POOL_RELAY_CHECKIN_INTERVAL_MS || 15 * 60 * 1000),
-    concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 12),
+    concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 6),
     maxPerRun: Number(process.env.POOL_RELAY_CHECKIN_MAX_PER_RUN || 2500),
     retryBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_RETRY_MS || 60 * 60 * 1000),
     noTodayBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_NOTODAY_MS || 6 * 60 * 60 * 1000),
     delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 120)
   };
+  // Adaptive throttle: ukur lag event-loop. Container 0,1 vCPU -> saat relay melayani
+  // request user, sweep otomatis melambat supaya app tidak ikut lambat.
+  let lag = 0;
+  let lagMark = Date.now();
+  const lagTimer = setInterval(() => {
+    const now = Date.now();
+    const d = now - lagMark - 200;
+    lagMark = now;
+    lag = Math.max(0, Math.round(d));
+  }, 200);
+  if (lagTimer.unref) lagTimer.unref();
   const stateFile = path.join(dir, 'checkin-state.json');
   const state = { accounts: {}, lastRun: null, running: false };
   let progress = null;
@@ -279,6 +290,7 @@ export function createCheckinService(opts) {
               await sleep(900);
               stt = await signinStatus(tok);
             }
+            row.code = stt.todayStatus;
             if (!stt.ok) {
               row.status = 'failed';
               row.err = stt.err;
@@ -293,7 +305,7 @@ export function createCheckinService(opts) {
               row.status = 'no_today';
               counters.noToday++;
               mark(email, day, 'no_today', {});
-            } else if (stt.todayStatus !== 1) {
+            } else if (stt.todayStatus !== 1 && stt.todayStatus !== 2) {
               row.status = 'not_eligible';
               counters.notEligible++;
               mark(email, day, 'not_eligible', {});
@@ -335,7 +347,7 @@ export function createCheckinService(opts) {
         counters.scanned++;
         if (progress) progress.done = counters.scanned;
         if (counters.scanned % 25 === 0) save();
-        await sleep(cfg.delayMs);
+        await sleep(cfg.delayMs + Math.min(900, lag * 2));
       }
     };
     const workers = [];
