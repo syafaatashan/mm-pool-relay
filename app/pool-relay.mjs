@@ -306,7 +306,7 @@ function sidFromUrl(url) {
 async function appCredFor(url) {
   const sid = url ? sidFromUrl(url) : null;
   if (sid && appSessions[sid]) {
-    const rec = poolMod.readPoolTokens(DIR)[appSessions[sid]];
+    const rec = poolTokens()[appSessions[sid]];
     if (rec && rec.accessToken) return { email: appSessions[sid], token: rec.accessToken, sid, viaSession: true };
   }
   const a = await appCred();
@@ -334,12 +334,12 @@ async function pinnedCred() {
   let email = null;
   try { email = JSON.parse(fs.readFileSync(f, 'utf8')).email; } catch (e) {}
   if (!email) return null;
-  const rec = poolMod.readPoolTokens(DIR)[email];
+  const rec = poolTokens()[email];
   if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > Date.now())) {
     return { email, token: rec.accessToken };
   }
   // Paksa pool me-refresh HANYA akun ini (exclude akun lain).
-  const all = Object.keys(poolMod.readPoolTokens(DIR));
+  const all = Object.keys(poolTokens());
   try {
     const p = await poolMod.poolCredential(DIR, { exclude: all.filter((e) => e !== email), minCredit: 1, log: (m) => log(m) });
     if (p && p.email === email) { log('token akun utama di-refresh: ' + email.slice(0, 4) + '***'); return { email: p.email, token: p.token }; }
@@ -378,7 +378,7 @@ async function appIdentityInfo() {
 // Kandidat akun pool untuk probing (cari pemilik sesi / merge daftar task).
 async function candidateCreds(n) {
   const out = [];
-  const toks = poolMod.readPoolTokens(DIR) || {};
+  const toks = poolTokens() || {};
   const now = Date.now();
   // 1) dulu akun yang PUNYA sesi (peluang besar itu owner-nya)
   const owners = [...new Set(Object.values(sessionOwners))];
@@ -410,7 +410,7 @@ async function ownerCred(sid) {
   const email = appSessions[sid] || sessionOwners[sid];
   if (!email) return null;
   const now = Date.now();
-  const rec = (poolMod.readPoolTokens(DIR) || {})[email];
+  const rec = (poolTokens() || {})[email];
   if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > now)) return { email, token: rec.accessToken };
   try {
     const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
@@ -440,7 +440,7 @@ try { deviceAccounts = JSON.parse(fs.readFileSync(DEVICE_FILE, 'utf8')) || {}; }
 function saveDevices() { try { fs.writeFileSync(DEVICE_FILE, JSON.stringify(deviceAccounts)); } catch (e) {} }
 function tokenOf(email) {
   const now = Date.now();
-  const rec = (poolMod.readPoolTokens(DIR) || {})[email];
+  const rec = (poolTokens() || {})[email];
   if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > now)) return { email, token: rec.accessToken };
   try {
     const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
@@ -484,7 +484,7 @@ async function credForEmail(email) {
   if (!email) return null;
   let cred = tokenOf(email);
   if (cred) return cred;
-  const all = Object.keys(poolMod.readPoolTokens(DIR) || {});
+  const all = Object.keys(poolTokens() || {});
   try {
     const p = await poolMod.poolCredential(DIR, { exclude: all.filter((e) => e !== email), minCredit: 1, log: () => {} });
     if (p && p.email === email) return { email, token: p.token };
@@ -554,7 +554,7 @@ async function fetchTree(cred, maxPages) {
   return out;
 }
 async function allTreeCreds() {
-  const toks = poolMod.readPoolTokens(DIR) || {};
+  const toks = poolTokens() || {};
   const now = Date.now();
   const list = [];
   for (const [email, rec] of Object.entries(toks)) {
@@ -766,14 +766,30 @@ const M4_ACCOUNTS_FILE = path.join(DIR, 'm4-accounts.json');
 // Aktivator M-Plan sisi server: verifikasi kuota + refresh token + pin otomatis.
 const activator = createActivator({
   dir: DIR, log, mask,
-  readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
+  readPoolTokens: () => poolTokens() || {},
   writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
 });
 // ---- SISTEM ATURAN M4 (rule engine) ----
 // Semua akun kita diarahkan ke M4 lewat satu akun seed. Aturan ini yang menentukan
 // pemaksaan model, jalur kandidat, fallback, dan "arming" flag kredit Token Plan.
 const rules = createRules({ dir: DIR, log });
-configureBilling({ DIR, rules, m4Seed, readPoolTokens: () => (poolMod.readPoolTokens(DIR) || {}) });
+// --- Cache pool di memori: file 514KB / 1901 akun dibaca 20x per request ---
+let POOL_MEM = { at: 0, tokens: null, rank: null };
+const POOL_TTL = Number(process.env.POOL_RELAY_POOL_CACHE_TTL || 15000);
+function poolRefresh() {
+  try { POOL_MEM.tokens = poolMod.readPoolTokens(DIR) || {}; } catch (e) { POOL_MEM.tokens = {}; }
+  try { POOL_MEM.rank = poolMod.readPoolRanking(DIR) || []; } catch (e) { POOL_MEM.rank = []; }
+  POOL_MEM.at = Date.now();
+}
+function poolTokens() {
+  if (!POOL_MEM.tokens || Date.now() - POOL_MEM.at > POOL_TTL) poolRefresh();
+  return POOL_MEM.tokens;
+}
+function poolRank() {
+  if (!POOL_MEM.rank || Date.now() - POOL_MEM.at > POOL_TTL) poolRefresh();
+  return POOL_MEM.rank;
+}
+configureBilling({ DIR, rules, m4Seed, readPoolTokens: () => (poolTokens() || {}) });
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
 // Kredensial akun pool (email|password): env -> file state container -> file laptop.
 const ACCOUNTS_FILE_CANDIDATES = [
@@ -787,7 +803,7 @@ function accountsFile() {
 }
 const creditService = createCreditService({
   dir: DIR, log, mask,
-  readPoolTokens: () => poolMod.readPoolTokens(DIR) || {},
+  readPoolTokens: () => poolTokens() || {},
   writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
   // Self-healing: token pool mati -> login ulang dengan email+password.
   loginAccount: async (email) => {
@@ -837,7 +853,7 @@ async function ensureConverted(email) {
     for (const rr of (Array.isArray(a.type2Rows) ? a.type2Rows : [])) { const e = Number(rr.expire_at_ms || 0); if (e > expire) expire = e; }
     // Akun belum pernah di-scan -> baca saldo type-2 langsung dari MiniMax.
     if (type2 <= 0) {
-      const rec = (poolMod.readPoolTokens(DIR) || {})[email] || {};
+      const rec = (poolTokens() || {})[email] || {};
       const tok = rec.accessToken;
       if (tok) {
         const b = await creditService.balances(email, tok, '');
@@ -1059,7 +1075,7 @@ async function m4Candidates() {
   // 2) akun yang pernah berhasil (state m4-accounts.json)
   for (const e of readM4Accounts()) { if (out.length >= lim) break; const t = tokenOf(e); if (t) push(t); }
   // 3) pool ranking (kredit terbesar) sebagai cadangan
-  for (const a of (poolMod.readPoolRanking(DIR) || [])) { if (out.length >= lim) break; const t = tokenOf(a.email); if (t) push(t); }
+  for (const a of (poolRank() || [])) { if (out.length >= lim) break; const t = tokenOf(a.email); if (t) push(t); }
   return out;
 }
 // POST upstream (jalur normal /v1/*) dengan rotasi akun:
@@ -1434,7 +1450,7 @@ async function handle(req, res) {
     if (!hasKey(req, url)) {
       return json(res, 200, { ok: true, service: 'pool-relay', openMode: OPEN_MODE });
     }
-    const rank = poolMod.readPoolRanking(DIR);
+    const rank = poolRank();
     const exhausted = poolMod.readPoolExhausted(DIR);
     return json(res, 200, {
       ok: true, service: 'pool-relay', upstream: 'https://agent.minimax.io',
@@ -1462,7 +1478,7 @@ async function handle(req, res) {
     const a = await appCred();
     const ident = await appIdentityInfo();
     const left = a ? await liveCredit(a.email, a.token) : null;
-    const rank = poolMod.readPoolRanking(DIR) || [];
+    const rank = poolRank() || [];
     return json(res, 200, {
       lane: 'pool',
       uiIdentity: ident.name || 'MiniMax504995',
@@ -1492,7 +1508,7 @@ async function handle(req, res) {
     // AUDIT 2026-12-05: endpoint ini memicu verifikasi ke MiniMax + mengubah state.
     // Wajib API key / cookie sesi - jangan sampai bisa dipicu anonim.
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/verify'));
-    const rank = (poolMod.readPoolRanking(DIR) || []).map((a) => a.email).filter(Boolean);
+    const rank = (poolRank() || []).map((a) => a.email).filter(Boolean);
     const st = activator.readState();
     const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
     // Seed (akun ber-M-Plan) WAJIB ikut dicek: tanpa ini verify selalu 0
@@ -1500,7 +1516,7 @@ async function handle(req, res) {
     const seed = await m4Seed();
     if (seed && seed.email) {
       try {
-        const pool = poolMod.readPoolTokens(DIR) || {};
+        const pool = poolTokens() || {};
         const rec = pool[seed.email] || {};
         if (rec.accessToken !== seed.accessToken || !rec.refreshToken) {
           rec.accessToken = seed.accessToken;
@@ -1899,7 +1915,7 @@ async function handle(req, res) {
     } catch (e) {}
     let token = null;
     if (owner) {
-      const toks = poolMod.readPoolTokens(DIR);
+      const toks = poolTokens();
       const rec = toks[owner];
       if (rec && rec.accessToken) token = rec.accessToken;
     }
@@ -1984,7 +2000,7 @@ async function handle(req, res) {
     try {
       const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
       const owner = (st.sessions || {})[sid];
-      if (owner) { const rec = poolMod.readPoolTokens(DIR)[owner]; if (rec) token = rec.accessToken; }
+      if (owner) { const rec = poolTokens()[owner]; if (rec) token = rec.accessToken; }
     } catch (e) {}
     if (!token) token = (await poolCred()).token;
     const r = await cloudGet(token, '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message?limit=50&client=desktop');
@@ -2046,7 +2062,7 @@ server.listen(PORT, HOST, () => {
     setInterval(() => {
       (async () => {
         try {
-          const rank = (poolMod.readPoolRanking(DIR) || []).map((a) => a.email).filter(Boolean);
+          const rank = (poolRank() || []).map((a) => a.email).filter(Boolean);
           const st = activator.readState();
           const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
           await activator.verify(cands);

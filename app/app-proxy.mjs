@@ -31,6 +31,8 @@ function retoken(url, token) {
 }
 
 const UPSTREAM = 'https://agent.minimax.io';
+const HTML_CACHE = new Map();
+const HTML_TTL = Number(process.env.POOL_RELAY_HTML_CACHE_TTL || 60000);
 const MINIMAX_CLOUD_CONFIG_PATH = '/minimax-cloud/api/v1/config';
 // Host openplatform. Browser app memanggilnya LANGSUNG (cross-origin) -> CORS diblokir
 // + token fake -> 401 "not login" (pre-existing, juga terjadi saat pakai API key).
@@ -307,7 +309,11 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
   if (isCreate && upstream.status === 200) {
     try {
-      const txt = await upstream.text();
+    const hkey = 'html:' + url.pathname;
+    const hit = HTML_CACHE.get(hkey);
+    let txt = null;
+    if (hit && Date.now() - hit.at < HTML_TTL) txt = hit.txt;
+    if (txt === null) { txt = await upstream.text(); HTML_CACHE.set(hkey, { txt: txt, at: Date.now() }); }
       let j = null; try { j = JSON.parse(txt); } catch (e) {}
       const s2 = j && (j.session_id || (j.data && j.data.session_id));
       if (s2) ctx.recordSession(String(s2), usedCred.email);
