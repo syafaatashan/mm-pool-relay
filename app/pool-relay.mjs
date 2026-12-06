@@ -1203,7 +1203,9 @@ async function poolUpstream(path, upstreamBody) {
     }
     // Error kredit di body 200 (base_resp 1008 / "insufficient balance") ->
     // harus dianggap kredit habis & ganti akun, bukan diteruskan ke klien.
-    if (res.status === 200 && !upstreamBody.stream) {
+    const ct0 = String(res.headers.get('content-type') || '').toLowerCase();
+    const isTextual0 = ct0.indexOf('json') !== -1 || ct0.indexOf('text/') !== -1 || ct0.indexOf('event-stream') !== -1;
+    if (res.status === 200 && !upstreamBody.stream && isTextual0) {
       try {
         const t2 = await res.text();
         if (isCreditErrorText(t2)) {
