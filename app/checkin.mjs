@@ -148,7 +148,7 @@ export function createCheckinService(opts) {
   const cfg = {
     enabled: String(process.env.POOL_RELAY_CHECKIN || '1') !== '0',
     intervalMs: Number(process.env.POOL_RELAY_CHECKIN_INTERVAL_MS || 15 * 60 * 1000),
-    concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 6),
+    concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 3),
     maxPerRun: Number(process.env.POOL_RELAY_CHECKIN_MAX_PER_RUN || 2500),
     retryBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_RETRY_MS || 60 * 60 * 1000),
     noTodayBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_NOTODAY_MS || 6 * 60 * 60 * 1000),
@@ -347,7 +347,7 @@ export function createCheckinService(opts) {
         counters.scanned++;
         if (progress) progress.done = counters.scanned;
         if (counters.scanned % 25 === 0) save();
-        await sleep(cfg.delayMs + Math.min(900, lag * 2));
+        await sleep(cfg.delayMs + Math.min(1500, lag * 3));
       }
     };
     const workers = [];
