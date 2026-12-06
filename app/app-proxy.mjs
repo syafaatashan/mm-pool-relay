@@ -479,6 +479,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   // upstream dialirkan di background + keepalive. Jadi 200 langsung ke browser.
   if (method === 'GET' && /\/minimax-cloud\/api\/v1\/events/.test(url.pathname)) {
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
+    try { res.flushHeaders(); } catch (e) {}
     (async () => {
       let beat = null;
       try {
