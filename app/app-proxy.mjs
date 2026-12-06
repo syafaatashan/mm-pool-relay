@@ -395,6 +395,18 @@ export async function handleAppProxy(req, res, url, ctx) {
         target = UPSTREAM + rt.href;
       } else {
         h['authorization'] = 'Bearer ' + cred.token;
+        // Signature (yy/x-signature/x-timestamp/unix) & token param milik APP
+        // (untuk identitas palsu relay) - JANGAN diteruskan ke MiniMax:
+        // upstream resolve user dari param itu -> project/agent list jadi kosong.
+        delete h['yy'];
+        delete h['x-signature'];
+        delete h['x-timestamp'];
+        delete h['unix'];
+        try {
+          const u2 = new URL(urlOut.href);
+          u2.searchParams.delete('token');
+          target = UPSTREAM + u2.pathname + u2.search;
+        } catch (e) {}
       }
       // Jalur MiniMax API (bukan M-Plan): kunci sk-cp akun dedicated, host api.minimax.io.
       // Body ASLI (bodyBuf) dipakai supaya model tetap M4 saat dilayani via API.
