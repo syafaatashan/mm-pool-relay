@@ -35,7 +35,8 @@ const UPSTREAM = 'https://agent.minimax.io';
 const HTML_CACHE = new Map();
 const HTML_TTL = Number(process.env.POOL_RELAY_HTML_CACHE_TTL || 60000);
 const SHELL_CACHE = new Map();
-const SHELL_TTL = Number(process.env.POOL_RELAY_SHELL_CACHE_TTL || 60000);
+const SHELL_TTL = Number(process.env.POOL_RELAY_SHELL_CACHE_TTL || 120000);
+const SHELL_STALE = Number(process.env.POOL_RELAY_SHELL_STALE_MS || 900000);
 const MINIMAX_CLOUD_CONFIG_PATH = '/minimax-cloud/api/v1/config';
 // Host openplatform. Browser app memanggilnya LANGSUNG (cross-origin) -> CORS diblokir
 // + token fake -> 401 "not login" (pre-existing, juga terjadi saat pakai API key).
@@ -142,8 +143,53 @@ async function handlePlatform(req, res, url, ident, ctx) {
   return res.end(JSON.stringify(payload));
 }
 
+function shellKey(ident) { return 'shell:/:' + String(ident.userID || '') + ':' + String(ident.realUserID || ''); }
+function buildShell(txt, ident, hdr) {
+  const html = injectScript(txt, ident);
+  const raw = Buffer.from(html, 'utf8');
+  const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+  const gz = zlib.gzipSync(raw, { level: 6 });
+  return { raw: raw, br: br, gz: gz, hdr: hdr || { 'content-type': 'text/html; charset=utf-8' }, at: Date.now() };
+}
+function serveShell(res, ent, ae, ms, tag) {
+  const h = Object.assign({}, ent.hdr || {});
+  let body = ent.raw; let enc = null;
+  if (ae.indexOf('br') !== -1) { body = ent.br; enc = 'br'; }
+  else if (ae.indexOf('gzip') !== -1) { body = ent.gz; enc = 'gzip'; }
+  if (enc) h['content-encoding'] = enc;
+  h['content-length'] = String(body.length);
+  h['x-relay-shell'] = tag;
+  h['x-relay-ms'] = String(ms);
+  res.writeHead(200, h);
+  return res.end(body);
+}
+const SHELL_REFRESHING = new Set();
+function refreshShell(ctx, ident, pathname, key) {
+  if (SHELL_REFRESHING.has(key)) return;
+  SHELL_REFRESHING.add(key);
+  Promise.resolve().then(async () => {
+    const creds = await ctx.mergeCreds(1);
+    if (!creds || !creds.length) return;
+    const r = await ctx.fetchUpstream(UPSTREAM + pathname, { method: 'GET', headers: { authorization: 'Bearer ' + creds[0].token, accept: 'text/html', 'accept-encoding': 'gzip' } });
+    if (!r || r.status !== 200) return;
+    const txt = await r.text();
+    SHELL_CACHE.set(key, buildShell(txt, ident, {}));
+  }).catch(() => {}).then(() => { SHELL_REFRESHING.delete(key); });
+}
 export async function handleAppProxy(req, res, url, ctx) {
   const ident = await getIdentity(ctx);
+  const t0 = Date.now();
+  const ae0 = String(req.headers['accept-encoding'] || '').toLowerCase();
+  const navHtml = req.method === 'GET' && String(req.headers.accept || '').toLowerCase().indexOf('text/html') !== -1;
+  if (navHtml && url.pathname === '/') {
+    const key0 = shellKey(ident);
+    const ent0 = SHELL_CACHE.get(key0);
+    if (ent0) {
+      const age = Date.now() - ent0.at;
+      if (age < SHELL_TTL) { serveShell(res, ent0, ae0, Date.now() - t0, 'HIT'); return; }
+      if (age < SHELL_STALE) { serveShell(res, ent0, ae0, Date.now() - t0, 'STALE'); refreshShell(ctx, ident, url.pathname, key0); return; }
+    }
+  }
   const method = req.method;
   if (url.pathname === PLATFORM_PREFIX || url.pathname.startsWith(PLATFORM_PREFIX + '/')) {
     return handlePlatform(req, res, url, ident, ctx);
@@ -352,23 +398,22 @@ export async function handleAppProxy(req, res, url, ctx) {
   const ct = (upstream.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('text/html')) {
     const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
-    const skey = 'shell:' + url.pathname + ':' + String(ident.userID || '') + ':' + String(ident.realUserID || '');
-    let ent = SHELL_CACHE.get(skey);
+    const key = shellKey(ident);
+    let ent = SHELL_CACHE.get(key);
     if (!ent || Date.now() - ent.at > SHELL_TTL) {
       const txt = await upstream.text();
-      const html = injectScript(txt, ident);
-      const raw = Buffer.from(html, 'utf8');
-      const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
-      const gz = zlib.gzipSync(raw, { level: 6 });
-      ent = { raw: raw, br: br, gz: gz, at: Date.now() };
-      SHELL_CACHE.set(skey, ent);
+      ent = buildShell(txt, ident, out);
+      SHELL_CACHE.set(key, ent);
     }
+    const h = Object.assign({}, ent.hdr || out);
     let body = ent.raw; let enc = null;
     if (ae.indexOf('br') !== -1) { body = ent.br; enc = 'br'; }
     else if (ae.indexOf('gzip') !== -1) { body = ent.gz; enc = 'gzip'; }
-    if (enc) out['content-encoding'] = enc;
-    out['content-length'] = String(body.length);
-    res.writeHead(upstream.status, out);
+    if (enc) h['content-encoding'] = enc;
+    h['content-length'] = String(body.length);
+    h['x-relay-shell'] = 'MISS';
+    h['x-relay-ms'] = String(Date.now() - t0);
+    res.writeHead(upstream.status, h);
     return res.end(body);
   }
   res.writeHead(upstream.status, out);
