@@ -391,7 +391,10 @@ export async function handleAppProxy(req, res, url, ctx) {
     // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
     // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
     const owner = await ctx.ownerCred(sid);
-    if (owner) {
+    if (userCred) {
+      // Akun utama = pemilik semua sesi user -> JANGAN pernah pindah akun (riwayat utuh).
+      candidates.push(userCred);
+    } else if (owner) {
       candidates.push(owner);
     } else if (ctx.pinSessions && ctx.pinSessions()) {
       const d = await ctx.dedicatedCred();
@@ -407,7 +410,10 @@ export async function handleAppProxy(req, res, url, ctx) {
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
     // TAPI hanya untuk flow biasa: untuk agent/project akun identitas harus jadi #1,
     // kalau last-good (akun pool acak) mendahului -> project/agent list dijawab akun yg salah.
-    if (agentFlow || projectFlow) {
+    if (userCred) {
+      // AKUN UTAMA melayani semua flow app: agent list, project, pembuatan sesi, chat.
+      candidates.push(userCred);
+    } else if (agentFlow || projectFlow) {
       // 1) Kalau agent id sudah punya pemilik known -> pakai akun itu (konsisten).
       const knownOwner = agentId && ctx.agentOwner ? await ctx.agentOwner(agentId) : null;
       if (knownOwner && ctx.credForEmail) {
