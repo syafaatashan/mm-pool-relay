@@ -284,7 +284,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   const agentId = agentFlow ? agentIdOf(url, bodyBuf) : null;
   // Jalur project: daftar project & isi project HARUS dari akun yang sama,
   // kalau tidak history project kosong (project milik akun lain).
-  const projectFlow = /\/project(\/|$)/.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname);
+  const projectFlow = /\/project(\/|$)/.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname) || !!url.searchParams.get('project_id');
   // Cache soft-ok: kalau upstream masih error, layani dari cache (tanpa panggil upstream).
   const softSpec = APP_SOFT_PATHS[url.pathname];
   if (softSpec) {
