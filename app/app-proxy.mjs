@@ -293,6 +293,16 @@ export async function handleAppProxy(req, res, url, ctx) {
     } catch (e) { ctx.log && ctx.log('WARN profile: ' + (e && e.message)); }
   }
   if (method === 'GET' && url.pathname === TREE_PATH) {
+    // AKUN UTAMA: tree diambil dari akun user -> riwayat PERSIS sama dgn agent.minimax.io
+    const ucTree = ctx.userCred ? await ctx.userCred() : null;
+    if (ucTree) {
+      try {
+        const rTree = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { authorization: 'Bearer ' + ucTree.token, accept: 'application/json' } });
+        const tTree = await rTree.text();
+        res.writeHead(rTree.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        return res.end(tTree);
+      } catch (e) {}
+    }
     try {
       const sessions = await ctx.mergeTree();
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
@@ -344,6 +354,8 @@ export async function handleAppProxy(req, res, url, ctx) {
   const devKey = url.searchParams.get('uuid') ? 'uuid:' + url.searchParams.get('uuid')
     : (url.searchParams.get('device_id') ? 'did:' + url.searchParams.get('device_id') : null);
   const devCred = devKey ? await ctx.deviceCred(devKey) : null;
+  // AKUN UTAMA (user): identitas, riwayat, agents, projects, pembuatan sesi, chat.
+  const userCred = ctx.userCred ? await ctx.userCred() : null;
   let candidates = [];
   const seedCred = (seed && seed.accessToken) ? { email: String(seed.email || 'seed@m4'), token: seed.accessToken, gid: String(seed.gid || '') } : null;
   // FIX 50110: tanpa akun seed M-Plan, MiniMax menolak M4 (50110 kuota M-Plan habis).
@@ -457,7 +469,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
       // Jalur MiniMax API (bukan M-Plan): kunci sk-cp akun dedicated, host api.minimax.io.
       // Body ASLI (bodyBuf) dipakai supaya model tetap M4 saat dilayani via API.
-      if (wantsM4 && ctx.apiModeUpstream) {
+      if (wantsM4 && !userCred && ctx.apiModeUpstream) {
         const apiRes = await ctx.apiModeUpstream(url.pathname + url.search, bodyBuf);
         if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }

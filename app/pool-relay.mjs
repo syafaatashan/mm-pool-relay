@@ -361,6 +361,27 @@ async function appCred() {
   // terikat ke akun identitas UI -> memindahkannya = sesi jadi milik akun lain.
   return appCredCache;
 }
+// ---- AKUN UTAMA (user): kredensial OAuth + cookie untuk perpanjangan otomatis ----
+const USER_OAUTH_FILE = path.join(DIR, 'user-oauth.json');
+const USER_COOKIES_FILE = path.join(DIR, 'user-cookies.json');
+let userOAuth = null;
+let userCookies = null;
+try { userOAuth = JSON.parse(fs.readFileSync(USER_OAUTH_FILE, 'utf8')); } catch (e) {}
+try { userCookies = JSON.parse(fs.readFileSync(USER_COOKIES_FILE, 'utf8')); } catch (e) {}
+async function userCred() {
+  if (!userOAuth || !userOAuth.accessToken) return null;
+  const exp = Number(userOAuth.expiresAtMs || 0);
+  if (!exp || exp - 120000 > Date.now()) return { email: 'user@main', token: userOAuth.accessToken };
+  try {
+    const om = await import('./lib/oauth.mjs');
+    const c = await om.refreshAccessToken(userOAuth.refreshToken);
+    userOAuth = { accessToken: c.accessToken, refreshToken: c.refreshToken || userOAuth.refreshToken, expiresAtMs: c.expiresAtMs, at: Date.now() };
+    try { fs.writeFileSync(USER_OAUTH_FILE, JSON.stringify(userOAuth, null, 2), 'utf8'); } catch (e) {}
+    log('token akun utama di-refresh');
+    return { email: 'user@main', token: userOAuth.accessToken };
+  } catch (e) { log('token akun utama gagal di-refresh: ' + String((e && e.message) || e).slice(0, 60)); }
+  return null;
+}
 // Identitas yang ditampilkan UI (dikunci ke akun utama).
 const APP_IDENT_FILE = path.join(DIR, 'app-identity.json');
 let appIdentity = null;
@@ -714,6 +735,7 @@ const APP_CTX = {
   credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
   agentOwner: (id) => (id ? (agentOwners[String(id)] || null) : null),
   recordAgentOwner: (id, email) => { if (!id || !email) return; agentOwners[String(id)] = email; saveAgentOwners(); },
+  userCred: () => userCred(),
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
 };
