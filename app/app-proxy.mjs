@@ -167,7 +167,8 @@ function buildShell(txt, ident, hdr) {
   const raw = Buffer.from(html, 'utf8');
   const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
   const gz = zlib.gzipSync(raw, { level: 6 });
-  return { raw: raw, br: br, gz: gz, hdr: hdr || { 'content-type': 'text/html; charset=utf-8' }, at: Date.now() };
+  const h = Object.assign({ 'content-type': 'text/html; charset=utf-8' }, hdr || {});
+  return { raw: raw, br: br, gz: gz, hdr: h, at: Date.now() };
 }
 function serveShell(res, ent, ae, ms, tag) {
   const h = Object.assign({}, ent.hdr || {});
@@ -191,7 +192,8 @@ function refreshShell(ctx, ident, pathname, key) {
     const r = await ctx.fetchUpstream(UPSTREAM + pathname, { method: 'GET', headers: { authorization: 'Bearer ' + creds[0].token, accept: 'text/html', 'accept-encoding': 'gzip' } });
     if (!r || r.status !== 200) return;
     const txt = await r.text();
-    SHELL_CACHE.set(key, buildShell(txt, ident, {}));
+    const prev = SHELL_CACHE.get(key);
+    SHELL_CACHE.set(key, buildShell(txt, ident, (prev && prev.hdr) || {}));
   }).catch(() => {}).then(() => { SHELL_REFRESHING.delete(key); });
 }
 export async function handleAppProxy(req, res, url, ctx) {
