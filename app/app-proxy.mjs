@@ -253,6 +253,8 @@ export async function handleAppProxy(req, res, url, ctx) {
   if (method0 === 'GET' && /\/minimax-cloud\/api\/v1\/events/.test(url.pathname)) {
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
     try { res.flushHeaders(); } catch (e) {}
+    // Cloudflare butuh byte BODY pertama (bukan cuma header) -> kirim ping langsung.
+    try { res.write(': ping\n\n'); } catch (e) {}
     (async () => {
       let beat = null;
       try {
