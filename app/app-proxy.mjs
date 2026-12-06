@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 const SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
 const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
@@ -33,6 +34,8 @@ function retoken(url, token) {
 const UPSTREAM = 'https://agent.minimax.io';
 const HTML_CACHE = new Map();
 const HTML_TTL = Number(process.env.POOL_RELAY_HTML_CACHE_TTL || 60000);
+const SHELL_CACHE = new Map();
+const SHELL_TTL = Number(process.env.POOL_RELAY_SHELL_CACHE_TTL || 60000);
 const MINIMAX_CLOUD_CONFIG_PATH = '/minimax-cloud/api/v1/config';
 // Host openplatform. Browser app memanggilnya LANGSUNG (cross-origin) -> CORS diblokir
 // + token fake -> 401 "not login" (pre-existing, juga terjadi saat pakai API key).
@@ -184,6 +187,7 @@ export async function handleAppProxy(req, res, url, ctx) {
 
   const headers = {};
   for (const [k, v] of Object.entries(req.headers)) { if (!DROP_REQ.has(k.toLowerCase())) headers[k] = v; }
+  if (method === 'GET' && String(req.headers['accept'] || '').toLowerCase().indexOf('text/html') !== -1) headers['accept-encoding'] = 'gzip';
   const bodyBuf = (method !== 'GET' && method !== 'HEAD') ? await readBody(req) : null;
   const sid = sidFrom(url);
   const isCreate = method === 'POST' && /\/session$/.test(url.pathname);
@@ -347,11 +351,25 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
   const ct = (upstream.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('text/html')) {
-    const txt = await upstream.text();
-    const html = injectScript(txt, ident);
-    out['content-length'] = Buffer.byteLength(html);
+    const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const skey = 'shell:' + url.pathname + ':' + String(ident.userID || '') + ':' + String(ident.realUserID || '');
+    let ent = SHELL_CACHE.get(skey);
+    if (!ent || Date.now() - ent.at > SHELL_TTL) {
+      const txt = await upstream.text();
+      const html = injectScript(txt, ident);
+      const raw = Buffer.from(html, 'utf8');
+      const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
+      const gz = zlib.gzipSync(raw, { level: 6 });
+      ent = { raw: raw, br: br, gz: gz, at: Date.now() };
+      SHELL_CACHE.set(skey, ent);
+    }
+    let body = ent.raw; let enc = null;
+    if (ae.indexOf('br') !== -1) { body = ent.br; enc = 'br'; }
+    else if (ae.indexOf('gzip') !== -1) { body = ent.gz; enc = 'gzip'; }
+    if (enc) out['content-encoding'] = enc;
+    out['content-length'] = String(body.length);
     res.writeHead(upstream.status, out);
-    return res.end(html);
+    return res.end(body);
   }
   res.writeHead(upstream.status, out);
   if (!upstream.body) return res.end();
