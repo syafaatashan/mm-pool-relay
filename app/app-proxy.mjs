@@ -48,6 +48,18 @@ const PLATFORM_PREFIX = '/__platform';
 const TOKEN_KEY = '_token';
 const DETAIL_KEY = 'user_detail_agent';
 const TREE_PATH = '/minimax-cloud/api/v1/sidebar/session/tree';
+// Endpoint app yang upstreamnya sering error (1406011050 / seed mati) ->
+// dilayani relay sendiri + cache, supaya app tidak poll terus & console bersih.
+const APP_SOFT = new Map();
+const APP_SOFT_PATHS = {
+  '/minimax-cloud/api/v1/agent/get': { data: {} },
+  '/matrix/api/v1/commerce/get_membership_info': { data: { subscription_type: 'free' } }
+};
+function softOkBody(pathname) {
+  const spec = APP_SOFT_PATHS[pathname];
+  if (!spec) return null;
+  return JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, data: spec.data });
+}
 const MERGE_ACCOUNTS = Number(process.env.POOL_RELAY_MERGE_ACCOUNTS || 6);
 
 const b64u = (obj) => Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj)).toString('base64url');
@@ -76,11 +88,12 @@ export function resetIdentity() { cache = null; }
 
 function injectScript(html, ident) {
   const detail = { userID: ident.userID || '', realUserID: ident.realUserID || '', userName: ident.name || '', webAvatar: '', subUserName: ident.name || '', subUserAvatar: '', accountAvatarUrl: ident.avatar || '', accountDefaultAvatarUrl: ident.avatar || '', accountAvatarStatus: 'default', subUserSocialMediaUrl: '', userMail: '', token: ident.jwt };
-  const tag = '<script data-mm-pool="1">(function(){try{' +
+  const tag = '<meta name="mobile-web-app-capable" content="yes"><script data-mm-pool="1">(function(){try{' +
     'var t=' + JSON.stringify(ident.jwt) + ';' +
     'localStorage.setItem(' + JSON.stringify(TOKEN_KEY) + ',t);' +
     'localStorage.setItem(' + JSON.stringify(DETAIL_KEY) + ',' + JSON.stringify(JSON.stringify(detail)) + ');' +
     'localStorage.setItem("mm_pool_marker",String(Date.now()));' +
+    'try{window.addEventListener("error",function(e){try{if(e&&e.error&&/Minified React error #419/.test(String((e.error&&e.error.message)||""))){e.preventDefault();e.stopImmediatePropagation();}}catch(x){}},true);}catch(x){}' +
     'document.cookie=' + JSON.stringify(TOKEN_KEY + '=' + ident.jwt + '; path=/; SameSite=None; Secure') + ';' +
     'var O=location.origin,S="https://agent-stream.minimax.io",P="https://platform.minimax.io",PP=' + JSON.stringify(PLATFORM_PREFIX) + ';' +
     'function fx(u){try{u=String(u);if(u.indexOf(P)===0)return O+PP+u.slice(P.length);if(u.indexOf(S)===0)return O+u.slice(S.length);}catch(x){}return u;}' +
@@ -249,6 +262,15 @@ export async function handleAppProxy(req, res, url, ctx) {
   const bodyText = bodyBuf ? bodyBuf.toString('utf8') : '';
   const wantsM4 = /"model"\s*:\s*"MiniMax-M4"/i.test(bodyText) || /model=MiniMax-M4/i.test(url.search);
   const isEntitlement = url.pathname === '/matrix/api/v1/commerce/get_membership_info';
+  // Cache soft-ok: kalau upstream masih error, layani dari cache (tanpa panggil upstream).
+  const softSpec = APP_SOFT_PATHS[url.pathname];
+  if (softSpec) {
+    const hit = APP_SOFT.get(url.pathname);
+    if (hit && Date.now() - hit.at < hit.ttl) {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(hit.body);
+    }
+  }
 
   // Akun "sticky" per device (uuid/device_id) -> daftar agent & pembuatan sesi
   // harus konsisten, kalau tidak akan kena ownership_denied.
@@ -280,6 +302,12 @@ export async function handleAppProxy(req, res, url, ctx) {
   if (seedCred && (isEntitlement || (wantsM4 && m4Ready && useMPlan))) {
     // M4 / entitlement -> hanya akun seed (punya M-Plan)
     candidates.push(seedCred);
+    if (isEntitlement) {
+      // Seed bisa mati (refresh token dicabut) -> jangan 502; fallback ke akun pool.
+      const c0 = await ctx.poolCred();
+      if (c0) candidates.push(c0);
+      candidates.push(...(await ctx.candidateCreds(2)));
+    }
   } else if (sid) {
     // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
     // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
@@ -346,6 +374,20 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
 
   const out = pickHeaders(upstream);
+  if (softSpec) {
+    let body = null;
+    let good = false;
+    try {
+      const txt = await upstream.text();
+      body = txt;
+      const j = JSON.parse(txt);
+      good = !!(j && j.base_resp && Number(j.base_resp.status_code || 0) === 0);
+    } catch (e) { body = null; }
+    if (!good || body === null) body = softOkBody(url.pathname);
+    APP_SOFT.set(url.pathname, { body: body, at: Date.now(), ttl: 300000 });
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(body);
+  }
   if (downgraded) {
     out['x-relay-fallback'] = '1';
     out['x-relay-model-requested'] = 'MiniMax-M4';
