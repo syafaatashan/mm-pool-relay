@@ -394,5 +394,24 @@ export function createCheckinService(opts) {
       rows: rows.slice(0, n)
     };
   }
-  return { cfg: cfg, run: run, summary: summary, report: report, status: signinStatus, claim: claimSignin };
+  // Top-up satu akun: klaim check-in (+400 poin) lalu pakai ulang AKUN YANG SAMA.
+  async function claimFor(email) {
+    try {
+      const pool = readPool() || {};
+      const rec = pool[email];
+      if (!rec) return { ok: false, reason: 'akun_tidak_ada' };
+      const tok = await tokenFor(email, rec, null);
+      if (!tok) return { ok: false, reason: 'token_gagal' };
+      const stt = await signinStatus(tok);
+      if (!stt.ok) return { ok: false, reason: stt.err };
+      if (stt.claimedToday) return { ok: true, claimed: false, reason: 'sudah_diklaim' };
+      const cl = await claimSignin(tok);
+      if (cl.claimResult === 1) return { ok: true, claimed: true, points: cl.points };
+      if (cl.claimResult === 2) return { ok: true, claimed: false, reason: 'sudah_diklaim' };
+      return { ok: false, reason: 'claim_result=' + cl.claimResult };
+    } catch (e) {
+      return { ok: false, reason: String((e && e.message) || e).slice(0, 80) };
+    }
+  }
+  return { cfg: cfg, run: run, summary: summary, report: report, status: signinStatus, claim: claimSignin, claimFor: claimFor };
 }

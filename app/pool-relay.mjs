@@ -677,6 +677,8 @@ const APP_CTX = {
   deviceCred: (k) => deviceCred(k),
   mergeCreds: (n) => mergeCreds(n),
   mergeTree: () => mergeTree(),
+  pinnedCred: async () => { const c = await pinnedCred(); return c ? { email: c.email, token: c.token } : null; },
+  topUp: async (email) => checkin.claimFor(email),
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
 };

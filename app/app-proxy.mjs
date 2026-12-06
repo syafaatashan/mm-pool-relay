@@ -52,7 +52,6 @@ const TREE_PATH = '/minimax-cloud/api/v1/sidebar/session/tree';
 // dilayani relay sendiri + cache, supaya app tidak poll terus & console bersih.
 const APP_SOFT = new Map();
 const APP_SOFT_PATHS = {
-  '/minimax-cloud/api/v1/agent/get': { data: {} },
   '/matrix/api/v1/commerce/get_membership_info': { data: { subscription_type: 'free' } }
 };
 function softOkBody(pathname) {
@@ -267,6 +266,8 @@ export async function handleAppProxy(req, res, url, ctx) {
   const bodyText = bodyBuf ? bodyBuf.toString('utf8') : '';
   const wantsM4 = /"model"\s*:\s*"MiniMax-M4"/i.test(bodyText) || /model=MiniMax-M4/i.test(url.search);
   const isEntitlement = url.pathname === '/matrix/api/v1/commerce/get_membership_info';
+  // Jalur agent/sesi: agent id milik satu akun -> daftar agent & pembuatan sesi HARUS akun sama.
+  const agentFlow = /^\/minimax-cloud\/api\/v1\/agent(\/|$)/.test(url.pathname) || /^\/minimax-cloud\/api\/v1\/session$/.test(url.pathname);
   // Cache soft-ok: kalau upstream masih error, layani dari cache (tanpa panggil upstream).
   const softSpec = APP_SOFT_PATHS[url.pathname];
   if (softSpec) {
@@ -274,13 +275,6 @@ export async function handleAppProxy(req, res, url, ctx) {
     if (hit && Date.now() - hit.at < hit.ttl) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(hit.body);
-    }
-    if (url.pathname === '/minimax-cloud/api/v1/agent/get') {
-      // Upstream selalu error (1406011050) untuk akun pool -> jangan panggil upstream sama sekali.
-      const body0 = softOkBody(url.pathname);
-      APP_SOFT.set(url.pathname, { body: body0, at: Date.now(), ttl: 300000 });
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      return res.end(body0);
     }
   }
 
@@ -337,12 +331,23 @@ export async function handleAppProxy(req, res, url, ctx) {
     // Sesi baru: akun dedicated dulu -> kredit type-1 terkumpul di satu akun.
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
     if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
-    const d = await ctx.dedicatedCred();
-    if (d) candidates.push(d);
-    if (devCred) candidates.push(devCred);
-    const c = await ctx.poolCred();
-    if (c) candidates.push(c);
-    candidates.push(...(await ctx.candidateCreds(2)));
+    if (agentFlow) {
+      // Akun identitas UI (pinned) jadi kandidat #1: agent id yg dipakai app milik akun ini,
+      // jadi pembuatan sesi & isi sesi tidak jatuh ke akun lain -> riwayat tetap utuh.
+      const pc = await ctx.pinnedCred();
+      if (pc) candidates.push(pc);
+      if (devCred) candidates.push(devCred);
+      const d0 = await ctx.dedicatedCred();
+      if (d0) candidates.push(d0);
+      candidates.push(...(await ctx.candidateCreds(3)));
+    } else {
+      const d = await ctx.dedicatedCred();
+      if (d) candidates.push(d);
+      if (devCred) candidates.push(devCred);
+      const c = await ctx.poolCred();
+      if (c) candidates.push(c);
+      candidates.push(...(await ctx.candidateCreds(2)));
+    }
   }
   if (!candidates.length) {
     res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
@@ -350,6 +355,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
 
   let upstream = null, usedCred = candidates[0], lastErr = '';
+  let topUpTried = false;
   for (const cred of candidates) {
     try {
       let h = Object.assign({}, headers, { 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
@@ -372,8 +378,29 @@ export async function handleAppProxy(req, res, url, ctx) {
         if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
+      // Jalur agent: error bisnis (base_resp != 0) -> coba akun berikutnya,
+      // karena daftar agent harus dari akun yang benar-benar punya agent itu.
+      if (agentFlow && upstream.status === 200) {
+        try {
+          const txt = await upstream.text();
+          let bizOk = true;
+          try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk = false; } catch (e) {}
+          upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
+          if (!bizOk) { lastErr = '200 agent_business_error'; upstream = null; continue; }
+        } catch (e) {}
+      }
+      // Kredit akun habis -> klaim check-in (+400 poin) lalu ULANG dengan akun yang SAMA,
+      // supaya riwayat sesi tidak pindah akun.
+      if ((upstream.status === 402 || upstream.status === 50110) && cred.email && ctx.topUp && !topUpTried) {
+        topUpTried = true;
+        const tu = await ctx.topUp(cred.email);
+        if (tu && tu.claimed) {
+          upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
+          if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid) ctx.recordSession(sid, cred.email); break; }
+        }
+      }
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
-      if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; break; }
+      if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid && cred.email) ctx.recordSession(sid, cred.email); break; }
       lastErr = upstream.status + (upstream.status === 403 ? ' ownership_denied' : upstream.status === 402 ? ' insufficient_credit' : ' invalid_token');
       try { await upstream.body && upstream.body.cancel(); } catch (e) {}
       upstream = null;
