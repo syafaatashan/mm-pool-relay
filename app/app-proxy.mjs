@@ -273,6 +273,13 @@ export async function handleAppProxy(req, res, url, ctx) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(hit.body);
     }
+    if (url.pathname === '/minimax-cloud/api/v1/agent/get') {
+      // Upstream selalu error (1406011050) untuk akun pool -> jangan panggil upstream sama sekali.
+      const body0 = softOkBody(url.pathname);
+      APP_SOFT.set(url.pathname, { body: body0, at: Date.now(), ttl: 300000 });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(body0);
+    }
   }
 
   // Akun "sticky" per device (uuid/device_id) -> daftar agent & pembuatan sesi
@@ -371,6 +378,13 @@ export async function handleAppProxy(req, res, url, ctx) {
     } catch (e) { lastErr = (e && e.message) || 'error'; }
   }
   if (!upstream) {
+    if (softSpec) {
+      // Semua kandidat gagal (mis. token pool baru expired setelah restart) -> balas soft-ok, bukan 502.
+      const body1 = softOkBody(url.pathname) || JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, data: {} });
+      APP_SOFT.set(url.pathname, { body: body1, at: Date.now(), ttl: 300000 });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(body1);
+    }
     const kode = lastErr.indexOf('402') === 0 ? 409 : 502;
     res.writeHead(kode, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ error: { message: 'semua kandidat akun gagal (' + lastErr + ')', code: lastErr }, statusInfo: { code: 0, httpCode: 0, message: 'ok' } }));
