@@ -29,6 +29,7 @@ import { createRules } from './m4-rules.mjs';
 import { createCreditService } from './m4-credits.mjs';
 import { createCreditEngine } from './m4-credit-engine.mjs';
 import { createUsageMeter } from './m4-usage-meter.mjs';
+import { createCheckinService } from './checkin.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = path.join(HERE, '..', 'electron-rotate');
@@ -824,6 +825,15 @@ function poolRank() {
   return POOL_MEM.rank;
 }
 configureBilling({ DIR, rules, m4Seed, readPoolTokens: () => (poolTokens() || {}) });
+
+// ---- LAYERAN CHECK-IN HARIAN (bonus 400 kredit per akun pool) ----
+const checkin = createCheckinService({
+  dir: DIR,
+  log: (m) => log(m),
+  mask: (e) => mask(e),
+  readPoolTokens: () => poolTokens() || {},
+  writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m)
+});
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
 // Kredensial akun pool (email|password): env -> file state container -> file laptop.
 const ACCOUNTS_FILE_CANDIDATES = [
@@ -1770,6 +1780,35 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, pledged: n, engine: creditEngine.summary() });
   }
 
+  // ---- CHECK-IN HARIAN (bonus 400 kredit per akun pool) ----
+  if (p === '/relay/checkin' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin'));
+    return json(res, 200, { ok: true, service: 'pool-relay check-in', cfg: checkin.cfg, summary: checkin.summary() });
+  }
+  if (p === '/relay/checkin/run' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/run'));
+    const rawb = await bodyOf(req);
+    let b = null;
+    try { b = JSON.parse(rawb); } catch (e) {}
+    const opt = {
+      limit: b && b.limit ? Number(b.limit) : 0,
+      concurrency: b && b.concurrency ? Number(b.concurrency) : 0,
+      dryRun: !!(b && b.dryRun),
+      force: !!(b && b.force),
+      reason: 'manual'
+    };
+    if (b && b.wait) {
+      const r = await checkin.run(opt);
+      return json(res, 200, { ok: true, result: r, summary: checkin.summary() });
+    }
+    checkin.run(opt).catch((e) => log('check-in run error: ' + ((e && e.message) || e)));
+    return json(res, 202, { ok: true, started: true, summary: checkin.summary() });
+  }
+  if (p === '/relay/checkin/report' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/report'));
+    return json(res, 200, { ok: true, report: checkin.report(url.searchParams.get('limit')) });
+  }
+
   // ---- JALUR KONVERSI type-2 -> type-1 (kendali owner) ----
   if (p === '/relay/convert' && req.method === 'GET') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
@@ -2104,6 +2143,20 @@ server.listen(PORT, HOST, () => {
       })();
     }, tickMs);
     log('aktivator M-Plan aktif (tick ' + Math.round(tickMs / 60000) + ' menit)');
+  // Check-in harian: otomatis klaim bonus 400 kredit begitu tersedia.
+  if (checkin.cfg.enabled && checkin.cfg.intervalMs > 0) {
+    const ciTick = async () => {
+      try {
+        const s = checkin.summary();
+        if (!s.pending || s.pending <= 0) return;
+        log('check-in scheduler: ' + s.pending + ' akun belum klaim hari ini -> sweep');
+        await checkin.run({ reason: 'scheduler' });
+      } catch (e) { log('check-in scheduler error: ' + ((e && e.message) || e)); }
+    };
+    setInterval(() => { ciTick(); }, checkin.cfg.intervalMs);
+    setTimeout(() => { ciTick(); }, 120000);
+    log('check-in otomatis aktif (tick ' + Math.round(checkin.cfg.intervalMs / 60000) + ' menit, concurrency ' + checkin.cfg.concurrency + ')');
+  }
   }
   log('mode akses: ' + (OPEN_MODE
     ? 'TERBUKA - semua endpoint terbuka tanpa API key pool (POOL_RELAY_OPEN=1). Rate limit per-IP + anti-CSRF tetap aktif.'
