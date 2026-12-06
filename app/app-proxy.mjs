@@ -105,6 +105,19 @@ function injectScript(html, ident) {
   // Buang preload pixel Facebook: preload yang tidak dipakai = warning di console.
   return out.replace(/<link[^>]*facebook\.com[^>]*>/gi, '');
 }
+// Peta agent id -> akun pool pemiliknya (dipakai supaya daftar agent, pembuatan sesi,
+// dan isi sesi SELALU memakai akun yang sama -> riwayat sesi tidak pindah akun).
+const AGENT_OWNER = new Map();
+function agentIdOf(url, bodyBuf) {
+  const m = String(url.pathname).match(/^\/minimax-cloud\/api\/v1\/agent\/(\d+)/);
+  if (m) return m[1];
+  try {
+    const j = JSON.parse((bodyBuf || Buffer.alloc(0)).toString('utf8'));
+    const n = j && j.name;
+    if (n && /^\d{6,}$/.test(String(n))) return String(n);
+  } catch (e) {}
+  return null;
+}
 function sidFrom(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
   const m2 = url.search.match(/[?&]session_id=([^&]+)/) || url.search.match(/[?&]sessionId=([^&]+)/);
@@ -268,6 +281,7 @@ export async function handleAppProxy(req, res, url, ctx) {
   const isEntitlement = url.pathname === '/matrix/api/v1/commerce/get_membership_info';
   // Jalur agent/sesi: agent id milik satu akun -> daftar agent & pembuatan sesi HARUS akun sama.
   const agentFlow = /^\/minimax-cloud\/api\/v1\/agent(\/|$)/.test(url.pathname) || /^\/minimax-cloud\/api\/v1\/session$/.test(url.pathname);
+  const agentId = agentFlow ? agentIdOf(url, bodyBuf) : null;
   // Cache soft-ok: kalau upstream masih error, layani dari cache (tanpa panggil upstream).
   const softSpec = APP_SOFT_PATHS[url.pathname];
   if (softSpec) {
@@ -325,21 +339,29 @@ export async function handleAppProxy(req, res, url, ctx) {
       if (d) candidates.push(d);
     } else {
       if (devCred) candidates.push(devCred);
-      candidates.push(...(await ctx.candidateCreds(3)));
+      // Owner sesi tidak dikenal (mis. state container baru): probe lebih luas,
+      // upstream balas 403 untuk akun yang bukan pemilik -> loop otomatis cari yg benar.
+      candidates.push(...(await ctx.candidateCreds(10)));
     }
   } else {
     // Sesi baru: akun dedicated dulu -> kredit type-1 terkumpul di satu akun.
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
     if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
     if (agentFlow) {
-      // Akun identitas UI (pinned) jadi kandidat #1: agent id yg dipakai app milik akun ini,
-      // jadi pembuatan sesi & isi sesi tidak jatuh ke akun lain -> riwayat tetap utuh.
+      // 1) Kalau agent id sudah punya pemilik known -> pakai akun itu (konsisten).
+      const knownOwner = agentId && ctx.agentOwner ? await ctx.agentOwner(agentId) : null;
+      if (knownOwner && ctx.credForEmail) {
+        const co = await ctx.credForEmail(knownOwner);
+        if (co) candidates.push(co);
+      }
+      // 2) Akun identitas UI (pinned) jadi kandidat berikutnya.
       const pc = await ctx.pinnedCred();
       if (pc) candidates.push(pc);
       if (devCred) candidates.push(devCred);
       const d0 = await ctx.dedicatedCred();
       if (d0) candidates.push(d0);
-      candidates.push(...(await ctx.candidateCreds(3)));
+      // 3) Probe pool lebih luas: agent id bisa milik akun mana pun.
+      candidates.push(...(await ctx.candidateCreds(12)));
     } else {
       const d = await ctx.dedicatedCred();
       if (d) candidates.push(d);
@@ -400,7 +422,13 @@ export async function handleAppProxy(req, res, url, ctx) {
         }
       }
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
-      if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid && cred.email) ctx.recordSession(sid, cred.email); break; }
+      if (![401, 402, 403, 50110].includes(upstream.status)) {
+        usedCred = cred;
+        LAST_GOOD = { cred: cred, at: Date.now() };
+        if (sid && cred.email) ctx.recordSession(sid, cred.email);
+        if (agentId && cred.email && ctx.recordAgentOwner) ctx.recordAgentOwner(agentId, cred.email);
+        break;
+      }
       lastErr = upstream.status + (upstream.status === 403 ? ' ownership_denied' : upstream.status === 402 ? ' insufficient_credit' : ' invalid_token');
       try { await upstream.body && upstream.body.cancel(); } catch (e) {}
       upstream = null;

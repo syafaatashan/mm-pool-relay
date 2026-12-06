@@ -344,8 +344,11 @@ async function pinnedCred() {
   try {
     const p = await poolMod.poolCredential(DIR, { exclude: all.filter((e) => e !== email), minCredit: 1, log: (m) => log(m) });
     if (p && p.email === email) { log('token akun utama di-refresh: ' + email.slice(0, 4) + '***'); return { email: p.email, token: p.token }; }
-    log('akun utama tidak bisa di-refresh -> lanjut pakai akun pool (identitas UI tetap dikunci)');
+    log('akun utama tidak bisa di-refresh -> coba login ulang');
   } catch (e) {}
+  const rl = await reloginAccount(email);
+  if (rl) return rl;
+  log('akun utama tidak bisa di-refresh/login -> lanjut pakai akun pool (identitas UI tetap dikunci)');
   return null;
 }
 async function appCred() {
@@ -354,7 +357,8 @@ async function appCred() {
   if (c) { appCredCache = { email: c.email, token: c.token, checkedAt: Date.now() }; return appCredCache; }
   const p = await poolCred({ rotate: false });
   appCredCache = { email: p.email, token: p.token, checkedAt: Date.now() };
-  try { fs.writeFileSync(path.join(DIR, 'app-proxy-account.json'), JSON.stringify({ email: p.email, ts: Date.now() }, null, 2), 'utf8'); } catch (e) {}
+  // JANGAN tulis app-proxy-account.json dengan akun acak: agent id & riwayat sesi
+  // terikat ke akun identitas UI -> memindahkannya = sesi jadi milik akun lain.
   return appCredCache;
 }
 // Identitas yang ditampilkan UI (dikunci ke akun utama).
@@ -651,6 +655,28 @@ async function fetchUpstreamCached(u, o) {
   return res;
 }
 
+// Peta agent id -> akun pool pemilik (persisten, agar sesi tidak berpindah akun).
+const AGENT_OWNER_FILE = path.join(DIR, 'app-agent-owners.json');
+let agentOwners = {};
+try { agentOwners = JSON.parse(fs.readFileSync(AGENT_OWNER_FILE, 'utf8')) || {}; } catch (e) {}
+function saveAgentOwners() { try { fs.writeFileSync(AGENT_OWNER_FILE, JSON.stringify(agentOwners)); } catch (e) {} }
+// Login ulang (email+password) untuk akun yang tokennya mati & tidak bisa di-refresh.
+async function reloginAccount(email) {
+  try {
+    const mod = await import('./lib/oauth.mjs');
+    const accs = poolMod.readPoolAccounts(process.env.MM_ROTATE_ACCOUNTS);
+    const acc = (accs.accounts || []).find((a) => a.email === email);
+    if (!acc) return null;
+    const r = await mod.loginWithPassword(acc.email, acc.password);
+    if (!r || !r.ok || !r.accessToken) return null;
+    const toks = poolTokens() || {};
+    toks[email] = { accessToken: r.accessToken, refreshToken: r.refreshToken || '', expiresAtMs: r.expiresAtMs || 0, at: Date.now() };
+    poolMod.writePoolTokens(DIR, toks);
+    poolRefresh();
+    log('akun utama login ulang: ' + email.slice(0, 4) + '***');
+    return { email: email, token: r.accessToken };
+  } catch (e) { return null; }
+}
 const APP_CTX = {
   log: (m) => log(m),
   fetchUpstream: (u, o) => fetchUpstreamCached(u, o),
@@ -679,6 +705,9 @@ const APP_CTX = {
   mergeTree: () => mergeTree(),
   pinnedCred: async () => { const c = await pinnedCred(); return c ? { email: c.email, token: c.token } : null; },
   topUp: async (email) => checkin.claimFor(email),
+  credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
+  agentOwner: (id) => (id ? (agentOwners[String(id)] || null) : null),
+  recordAgentOwner: (id, email) => { if (!id || !email) return; agentOwners[String(id)] = email; saveAgentOwners(); },
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
 };
