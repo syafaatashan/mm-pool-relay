@@ -349,7 +349,8 @@ export async function handleAppProxy(req, res, url, ctx) {
   } else {
     // Sesi baru: akun dedicated dulu -> kredit type-1 terkumpul di satu akun.
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
-    if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
+    // TAPI hanya untuk flow biasa: untuk agent/project akun identitas harus jadi #1,
+    // kalau last-good (akun pool acak) mendahului -> project/agent list dijawab akun yg salah.
     if (agentFlow || projectFlow) {
       // 1) Kalau agent id sudah punya pemilik known -> pakai akun itu (konsisten).
       const knownOwner = agentId && ctx.agentOwner ? await ctx.agentOwner(agentId) : null;
@@ -366,6 +367,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       // 3) Probe pool lebih luas: agent id bisa milik akun mana pun.
       candidates.push(...(await ctx.candidateCreds(12)));
     } else {
+      if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
       const d = await ctx.dedicatedCred();
       if (d) candidates.push(d);
       if (devCred) candidates.push(devCred);
