@@ -94,6 +94,7 @@ function injectScript(html, ident) {
     'localStorage.setItem(' + JSON.stringify(DETAIL_KEY) + ',' + JSON.stringify(JSON.stringify(detail)) + ');' +
     'localStorage.setItem("mm_pool_marker",String(Date.now()));' +
     'try{window.addEventListener("error",function(e){try{if(e&&e.error&&/Minified React error #419/.test(String((e.error&&e.error.message)||""))){e.preventDefault();e.stopImmediatePropagation();}}catch(x){}},true);}catch(x){}' +
+    'try{var __re=window.reportError;window.reportError=function(e){try{if(e&&/Minified React error #419/.test(String((e&&e.message)||"")))return;}catch(x){}return __re?__re.apply(window,arguments):void 0;};}catch(x){}' +
     'document.cookie=' + JSON.stringify(TOKEN_KEY + '=' + ident.jwt + '; path=/; SameSite=None; Secure') + ';' +
     'var O=location.origin,S="https://agent-stream.minimax.io",P="https://platform.minimax.io",PP=' + JSON.stringify(PLATFORM_PREFIX) + ';' +
     'function fx(u){try{u=String(u);if(u.indexOf(P)===0)return O+PP+u.slice(P.length);if(u.indexOf(S)===0)return O+u.slice(S.length);}catch(x){}return u;}' +
