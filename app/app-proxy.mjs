@@ -108,6 +108,10 @@ function injectScript(html, ident) {
 // Peta agent id -> akun pool pemiliknya (dipakai supaya daftar agent, pembuatan sesi,
 // dan isi sesi SELALU memakai akun yang sama -> riwayat sesi tidak pindah akun).
 const AGENT_OWNER = new Map();
+// Cache respons agent/get per agent id: app mem-poll agent/get berkali-kali,
+// probing akun tiap poll = container 0,1 vCPU kewalahan -> 502 dari tunnel.
+const AGENT_CACHE = new Map();
+const AGENT_CACHE_TTL = Number(process.env.POOL_RELAY_AGENT_CACHE_TTL || 120000);
 function agentIdOf(url, bodyBuf) {
   const m = String(url.pathname).match(/^\/minimax-cloud\/api\/v1\/agent\/(\d+)/);
   if (m) return m[1];
@@ -285,6 +289,13 @@ export async function handleAppProxy(req, res, url, ctx) {
   // Jalur project: daftar project & isi project HARUS dari akun yang sama,
   // kalau tidak history project kosong (project milik akun lain).
   const projectFlow = /\/project(\/|$)/.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname) || !!url.searchParams.get('project_id');
+  if (agentFlow && agentId && method === 'POST') {
+    const ahit = AGENT_CACHE.get(agentId);
+    if (ahit && Date.now() - ahit.at < AGENT_CACHE_TTL) {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(ahit.body);
+    }
+  }
   // Cache soft-ok: kalau upstream masih error, layani dari cache (tanpa panggil upstream).
   const softSpec = APP_SOFT_PATHS[url.pathname];
   if (softSpec) {
@@ -425,6 +436,7 @@ export async function handleAppProxy(req, res, url, ctx) {
           let bizOk = true;
           try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk = false; } catch (e) {}
           upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
+          if (agentId && agentFlow) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
           if (!bizOk) { lastErr = '200 agent_business_error'; upstream = null; continue; }
         } catch (e) {}
       }
