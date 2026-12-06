@@ -35,6 +35,8 @@ const UPSTREAM = 'https://agent.minimax.io';
 const HTML_CACHE = new Map();
 const HTML_TTL = Number(process.env.POOL_RELAY_HTML_CACHE_TTL || 60000);
 const SHELL_CACHE = new Map();
+let LAST_GOOD = null;
+const LAST_GOOD_TTL = Number(process.env.POOL_RELAY_LAST_GOOD_TTL || 300000);
 const SHELL_TTL = Number(process.env.POOL_RELAY_SHELL_CACHE_TTL || 120000);
 const SHELL_STALE = Number(process.env.POOL_RELAY_SHELL_STALE_MS || 900000);
 const MINIMAX_CLOUD_CONFIG_PATH = '/minimax-cloud/api/v1/config';
@@ -293,6 +295,8 @@ export async function handleAppProxy(req, res, url, ctx) {
     }
   } else {
     // Sesi baru: akun dedicated dulu -> kredit type-1 terkumpul di satu akun.
+    // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
+    if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
     const d = await ctx.dedicatedCred();
     if (d) candidates.push(d);
     if (devCred) candidates.push(devCred);
@@ -329,7 +333,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
-      if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; break; }
+      if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; break; }
       lastErr = upstream.status + (upstream.status === 403 ? ' ownership_denied' : upstream.status === 402 ? ' insufficient_credit' : ' invalid_token');
       try { await upstream.body && upstream.body.cancel(); } catch (e) {}
       upstream = null;
