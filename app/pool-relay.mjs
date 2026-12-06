@@ -616,9 +616,43 @@ async function platformToken() {
   if (!tok) log('platform token: tidak ditemukan (browser-account.json / identity-backup.json) -> /__platform degrade ke nol');
   return tok;
 }
+// ===== CACHE UPSTREAM (GET config/capabilities) =====
+// Endpoint boot ini dari upstream '1,8s dari container; dicache 60s -> boot app instan.
+const UP_CACHE = new Map();
+const UP_TTL = Number(process.env.POOL_RELAY_UP_CACHE_TTL || 60000);
+const UP_CACHEABLE = [' /minimax-cloud/api/v1/config', ' /minimax-cloud/api/v1/interaction/capabilities'];
+function upCacheable(u) {
+  try { const p = new URL(u).pathname; return UP_CACHEABLE.some((x) => p.indexOf(x) !== -1); } catch (e) { return false; }
+}
+async function fetchUpstreamCached(u, o) {
+  const method = (o && o.method) || 'GET';
+  const auth = (o && o.headers && (o.headers.authorization || o.headers.Authorization)) || '';
+  const key = auth + '|' + String(u);
+  const cacheable = method === 'GET' && upCacheable(u);
+  if (cacheable) {
+    const hit = UP_CACHE.get(key);
+    if (hit && Date.now() - hit.at < UP_TTL) {
+      return new Response(hit.body, { status: hit.status, headers: hit.headers });
+    }
+  }
+  const res = await fetch(u, o);
+  if (cacheable && res.status === 200) {
+    try {
+      const buf = Buffer.from(await res.arrayBuffer());
+      const hdrs = {};
+      res.headers.forEach((v, k) => { hdrs[k] = v; });
+      delete hdrs['content-encoding'];
+      delete hdrs['content-length'];
+      UP_CACHE.set(key, { body: buf, status: res.status, headers: hdrs, at: Date.now() });
+      return new Response(buf, { status: res.status, headers: hdrs });
+    } catch (e) {}
+  }
+  return res;
+}
+
 const APP_CTX = {
   log: (m) => log(m),
-  fetchUpstream: (u, o) => fetch(u, o),
+  fetchUpstream: (u, o) => fetchUpstreamCached(u, o),
   identity: () => appIdentityInfo(),
   platformToken: () => platformToken(),
   m4Seed: () => m4Seed(),
