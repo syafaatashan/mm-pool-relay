@@ -151,6 +151,7 @@ export function createCheckinService(opts) {
     concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 12),
     maxPerRun: Number(process.env.POOL_RELAY_CHECKIN_MAX_PER_RUN || 2500),
     retryBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_RETRY_MS || 60 * 60 * 1000),
+    noTodayBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_NOTODAY_MS || 6 * 60 * 60 * 1000),
     delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 120)
   };
   const stateFile = path.join(dir, 'checkin-state.json');
@@ -233,7 +234,10 @@ export function createCheckinService(opts) {
     state.running = true;
     const started = Date.now();
     const pool = readPool() || {};
-    const all = Object.keys(pool).filter((e) => pool[e] && (pool[e].accessToken || pool[e].refreshToken));
+    const accMap = await loadAccounts();
+    const emailSet = new Set(Object.keys(pool).filter((e) => pool[e] && (pool[e].accessToken || pool[e].refreshToken)));
+    for (const em of accMap.keys()) emailSet.add(em);
+    const all = Array.from(emailSet);
     const force = !!o.force;
     const limit = Number(o.limit) > 0 ? Number(o.limit) : cfg.maxPerRun;
     let skipped = 0;
@@ -242,13 +246,14 @@ export function createCheckinService(opts) {
       const st = state.accounts[email];
       if (!force && st && st.day === day && (st.status === 'claimed' || st.status === 'already')) { skipped++; continue; }
       if (!force && st && st.status === 'failed' && Date.now() - Number(st.at || 0) < cfg.retryBackoffMs) { skipped++; continue; }
+      if (!force && st && st.status === 'no_today' && Date.now() - Number(st.at || 0) < cfg.noTodayBackoffMs) { skipped++; continue; }
       todo.push(email);
       if (todo.length >= limit) break;
     }
     const counters = {
       pool: all.length, todo: todo.length, skipped: skipped, scanned: 0,
       claimed: 0, already: 0, ready: 0, failed: 0, throttled: 0, points: 0,
-      tokenDead: 0, relogin: 0, retried: 0
+      tokenDead: 0, relogin: 0, retried: 0, noToday: 0, notEligible: 0
     };
     rows = [];
     progress = { day: day, started: started, todo: todo.length, done: 0, counters: counters };
@@ -261,7 +266,7 @@ export function createCheckinService(opts) {
         const email = todo[i];
         const row = { email: maskEmail(email), at: Date.now() };
         try {
-          const tok = await tokenFor(email, pool[email], counters);
+          const tok = await tokenFor(email, pool[email] || {}, counters);
           if (!tok) {
             row.status = 'failed';
             row.err = 'token_mati';
@@ -279,10 +284,19 @@ export function createCheckinService(opts) {
               row.err = stt.err;
               counters.failed++;
               if (stt.http === 429) counters.throttled++;
-            } else if (stt.claimedToday) {
+            } else if (stt.claimedToday || stt.todayStatus === 3) {
               row.status = 'already';
               counters.already++;
               mark(email, day, 'already', {});
+            } else if (stt.todayStatus === null || stt.todayStatus === undefined || stt.todayStatus === 4) {
+              // Panel tanpa entry is_today (mis. scene 4): TIDAK eligible hari ini - bukan error.
+              row.status = 'no_today';
+              counters.noToday++;
+              mark(email, day, 'no_today', {});
+            } else if (stt.todayStatus !== 1) {
+              row.status = 'not_eligible';
+              counters.notEligible++;
+              mark(email, day, 'not_eligible', {});
             } else if (o.dryRun) {
               row.status = 'ready';
               counters.ready++;
