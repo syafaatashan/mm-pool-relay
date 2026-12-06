@@ -102,7 +102,9 @@ function injectScript(html, ident) {
     'try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){return oo.call(this,m,fx(u),arguments[2],arguments[3]);};}catch(x){}' +
     'try{var OE=window.EventSource;if(OE){var NE=function(u,c){return new OE(fx(u),c);};NE.prototype=OE.prototype;window.EventSource=NE;}}catch(x){}' +
     '}catch(e){}})();</script>';
-  return /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + tag) : tag + html;
+  const out = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + tag) : tag + html;
+  // Buang preload pixel Facebook: preload yang tidak dipakai = warning di console.
+  return out.replace(/<link[^>]*facebook\.com[^>]*>/gi, '');
 }
 function sidFrom(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
