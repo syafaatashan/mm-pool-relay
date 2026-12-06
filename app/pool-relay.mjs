@@ -710,6 +710,7 @@ const APP_CTX = {
   mergeTree: () => mergeTree(),
   pinnedCred: async () => { const c = await pinnedCred(); return c ? { email: c.email, token: c.token } : null; },
   topUp: async (email) => checkin.claimFor(email),
+  markExhausted: (email) => { try { poolMod.markPoolExhausted(DIR, email, 0); } catch (e) {} },
   credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
   agentOwner: (id) => (id ? (agentOwners[String(id)] || null) : null),
   recordAgentOwner: (id, email) => { if (!id || !email) return; agentOwners[String(id)] = email; saveAgentOwners(); },
@@ -1159,6 +1160,14 @@ async function m4Candidates() {
   for (const a of (poolRank() || [])) { if (out.length >= lim) break; const t = tokenOf(a.email); if (t) push(t); }
   return out;
 }
+// Deteksi error kredit di body (HTTP 200 + base_resp 1008/50110).
+function isCreditErrorText(txt) {
+  if (!txt) return false;
+  if (/"status_code"\s*:\s*(1008|50110)/.test(txt)) return true;
+  if (/"code"\s*:\s*1008/.test(txt)) return true;
+  if (/insufficient[_ ]balance/i.test(txt)) return true;
+  return false;
+}
 // POST upstream (jalur normal /v1/*) dengan rotasi akun:
 // 401 (token invalid) / 402 (kredit habis) / 403 -> pindah ke akun pool berikutnya.
 import { tryApiMode, apiModeStatus, resolveApiMode, apiUpstream } from './api-mode.mjs';
@@ -1166,7 +1175,7 @@ import { configureBilling, apiModeAccount } from './billing-account.mjs';
 async function poolUpstream(path, upstreamBody) {
   const apiHit = await tryApiMode(path, upstreamBody, () => m4Seed());
   if (apiHit) return { status: 200, res: apiHit.res, text: '', account: apiHit.account, apiMode: true };
-  const lim = Number(process.env.POOL_RELAY_LLM_TRY || 3);
+  const lim = Number(process.env.POOL_RELAY_LLM_TRY || 12);
   const text = JSON.stringify(upstreamBody);
   let last = null;
   for (let i = 0; i < lim; i++) {
@@ -1187,8 +1196,24 @@ async function poolUpstream(path, upstreamBody) {
       last = betterError(last, { status: res.status, res: null, text: t, account: pool.email });
       // 401 = token dicabut -> jangan dipakai lagi selama TTL
       if (res.status === 401) markBadAccount(pool.email);
+      // 402 = kredit akun ini habis -> tandai, jangan dicoba lagi
+      if (res.status === 402) { try { poolMod.markPoolExhausted(DIR, pool.email, 0); } catch (e) {} }
       log('LLM akun ' + mask(pool.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;
+    }
+    // Error kredit di body 200 (base_resp 1008 / "insufficient balance") ->
+    // harus dianggap kredit habis & ganti akun, bukan diteruskan ke klien.
+    if (res.status === 200 && !upstreamBody.stream) {
+      try {
+        const t2 = await res.text();
+        if (isCreditErrorText(t2)) {
+          try { poolMod.markPoolExhausted(DIR, pool.email, 0); } catch (e) {}
+          last = betterError(last, { status: 402, res: null, text: t2, account: pool.email });
+          log('LLM akun ' + mask(pool.email) + ' -> insufficient balance di body (ganti akun)');
+          continue;
+        }
+        return { status: 200, res: new Response(t2, { status: 200, headers: res.headers }), text: '', account: pool.email };
+      } catch (e) {}
     }
     return { status: res.status, res, text: '', account: pool.email };
   }
@@ -1225,6 +1250,19 @@ async function m4Upstream(path, upstreamBody, candidates) {
       activator.recordUse(cred.email, res.status, t);
       log('M4 akun ' + mask(cred.email) + ' -> HTTP ' + res.status + ' (ganti akun)');
       continue;
+    }
+    // Error kredit di body 200 (base_resp 1008 / "insufficient balance") -> ganti akun.
+    if (res.status === 200 && !upstreamBody.stream) {
+      try {
+        const t3 = await res.text();
+        if (isCreditErrorText(t3)) {
+          last = betterError(last, { status: 402, res: null, text: t3, account: cred.email });
+          activator.recordUse(cred.email, 402, t3);
+          log('M4 akun ' + mask(cred.email) + ' -> insufficient balance di body (ganti akun)');
+          continue;
+        }
+        return { status: 200, res: new Response(t3, { status: 200, headers: res.headers }), text: '', account: cred.email };
+      } catch (e) {}
     }
     activator.recordUse(cred.email, res.status, '');
     markM4Account(cred.email);

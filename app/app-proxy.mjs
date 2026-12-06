@@ -122,6 +122,39 @@ function agentIdOf(url, bodyBuf) {
   } catch (e) {}
   return null;
 }
+// Deteksi error KREDIT di dalam body (MiniMax balas HTTP 200 + base_resp error).
+// 1008 = insufficient balance, 50110 = kuota M-Plan habis.
+function isCreditErrorText(txt) {
+  if (!txt) return false;
+  if (/"status_code"\s*:\s*(1008|50110)/.test(txt)) return true;
+  if (/"code"\s*:\s*1008/.test(txt)) return true;
+  if (/insufficient[_ ]balance/i.test(txt)) return true;
+  return false;
+}
+// Baca 1 chunk pertama stream (tanpa menutup) -> cek error kredit sebelum stream diteruskan.
+async function peekStream(upstream) {
+  if (!upstream || !upstream.body) return { head: '', body: null };
+  const reader = upstream.body.getReader();
+  let first = null;
+  try { first = await reader.read(); } catch (e) { return { head: '', body: null }; }
+  const head = first && first.value ? Buffer.from(first.value).toString('utf8').slice(0, 1024) : '';
+  const body = new ReadableStream({
+    start(controller) {
+      if (first && !first.done && first.value) controller.enqueue(first.value);
+      (async () => {
+        try {
+          for (;;) {
+            const r = await reader.read();
+            if (r.done) { controller.close(); return; }
+            controller.enqueue(r.value);
+          }
+        } catch (e) { try { controller.close(); } catch (e2) {} }
+      })();
+    },
+    cancel(reason) { try { reader.cancel(reason); } catch (e) {} }
+  });
+  return { head: head, body: body };
+}
 function sidFrom(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
   const m2 = url.search.match(/[?&]session_id=([^&]+)/) || url.search.match(/[?&]sessionId=([^&]+)/);
@@ -394,6 +427,7 @@ export async function handleAppProxy(req, res, url, ctx) {
 
   let upstream = null, usedCred = candidates[0], lastErr = '';
   let topUpTried = false;
+  let creditErrors = 0;
   for (const cred of candidates) {
     try {
       let h = Object.assign({}, headers, { 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
@@ -428,27 +462,49 @@ export async function handleAppProxy(req, res, url, ctx) {
         if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
-      // Jalur agent: error bisnis (base_resp != 0) -> coba akun berikutnya,
-      // karena daftar agent harus dari akun yang benar-benar punya agent itu.
-      if ((agentFlow || projectFlow) && upstream.status === 200) {
-        try {
-          const txt = await upstream.text();
-          let bizOk = true;
-          try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk = false; } catch (e) {}
-          upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
-          if (agentId && agentFlow) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
-          if (!bizOk) { lastErr = '200 agent_business_error'; upstream = null; continue; }
-        } catch (e) {}
-      }
-      // Kredit akun habis -> klaim check-in (+400 poin) lalu ULANG dengan akun yang SAMA,
-      // supaya riwayat sesi tidak pindah akun.
-      if ((upstream.status === 402 || upstream.status === 50110) && cred.email && ctx.topUp && !topUpTried) {
-        topUpTried = true;
-        const tu = await ctx.topUp(cred.email);
-        if (tu && tu.claimed) {
-          upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
-          if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid) ctx.recordSession(sid, cred.email); break; }
+      // Deteksi error KREDIT: MiniMax balas HTTP 200 + base_resp.status_code 1008/50110
+      // ("insufficient balance"). Kalau tidak dicek di body, error-nya lolos ke user
+      // padahal masih ada 1.900 akun pool lain yang punya kredit.
+      let creditErr = (upstream.status === 402 || upstream.status === 50110);
+      const isStreamBody = /"stream"\s*:\s*true/i.test(bodyText);
+      if (upstream.status === 200 && !creditErr) {
+        if (isStreamBody) {
+          const fc = await peekStream(upstream);
+          if (isCreditErrorText(fc.head)) { creditErr = true; try { await fc.body.cancel(); } catch (e) {} }
+          else upstream = new Response(fc.body, { status: 200, headers: upstream.headers });
+        } else {
+          try {
+            const txt = await upstream.text();
+            if (isCreditErrorText(txt)) creditErr = true;
+            upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
+            if (agentId && agentFlow) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
+            if ((agentFlow || projectFlow) && !creditErr) {
+              let bizOk = true;
+              try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk = false; } catch (e) {}
+              if (!bizOk) { lastErr = '200 agent_business_error'; upstream = null; continue; }
+            }
+          } catch (e) {}
         }
+      }
+      if (creditErr) {
+        // Akun ini kehabisan kredit -> tandai supaya tidak dicoba lagi.
+        if (cred.email && ctx.markExhausted) ctx.markExhausted(cred.email);
+        // Akun sesi/agen/proyek: klaim check-in (+400 poin) lalu ulangi dengan AKUN YANG SAMA.
+        if ((sid || agentFlow || projectFlow) && cred.email && ctx.topUp && !topUpTried) {
+          topUpTried = true;
+          const tu = await ctx.topUp(cred.email);
+          if (tu && tu.claimed) {
+            upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
+            if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid) ctx.recordSession(sid, cred.email); break; }
+          }
+        }
+        creditErrors++;
+        lastErr = (upstream && upstream.status ? upstream.status : 200) + ' insufficient_credit';
+        try { await upstream.body && upstream.body.cancel(); } catch (e) {}
+        upstream = null;
+        // Jangan sampai kandidat habis: tarik akun pool lain yang belum habis.
+        if (candidates.length < 40) candidates.push(...(await ctx.candidateCreds(20)));
+        continue;
       }
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
       if (![401, 402, 403, 50110].includes(upstream.status)) {
@@ -471,9 +527,11 @@ export async function handleAppProxy(req, res, url, ctx) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(body1);
     }
-    const kode = lastErr.indexOf('402') === 0 ? 409 : 502;
+    const allCredit = creditErrors > 0 && lastErr.indexOf(' insufficient_credit') !== -1;
+    const kode = allCredit ? 402 : (lastErr.indexOf('402') === 0 ? 409 : 502);
+    const pesan = allCredit ? 'seluruh akun pool kehabisan kredit (insufficient balance)' : 'semua kandidat akun gagal (' + lastErr + ')';
     res.writeHead(kode, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ error: { message: 'semua kandidat akun gagal (' + lastErr + ')', code: lastErr }, statusInfo: { code: 0, httpCode: 0, message: 'ok' } }));
+    return res.end(JSON.stringify({ error: { message: pesan, code: lastErr }, statusInfo: { code: 0, httpCode: 0, message: 'ok' } }));
   }
 
   const out = pickHeaders(upstream);
