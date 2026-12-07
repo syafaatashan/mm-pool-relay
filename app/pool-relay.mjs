@@ -379,7 +379,11 @@ async function poolAnswer(sid, userText) {
   const lastLine = lines.length ? String(lines[lines.length - 1]) : '';
   if (ut && lastLine !== 'user: ' + ut) lines.push('user: ' + ut);
   const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna.\n\n' + lines.slice(-16).join('\n');
-  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 2048, stream: false, messages: [{ role: 'user', content: prompt }] };
+  // PENTING: MiniMax-M3.1-Flash WAJIB adaptive thinking (error 400 kalau thinking
+  // dimatikan) -> thinking panjang menghabiskan max_tokens -> tidak ada blok 'text'
+  // -> jawaban kosong -> fallback gagal. Pakai MiniMax-M3 (thinking bisa off) +
+  // max_tokens 8192 -> jawaban lengkap ~33 dtk (batas CF 100 dtk).
+  const body = { model: 'MiniMax-M3', max_tokens: 8192, stream: false, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: prompt }] };
   const raw = JSON.stringify(body);
   // Tanpa header signature: jalur LLM upstream menolak kalau ada signature palsu
   // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
@@ -396,7 +400,7 @@ async function poolAnswer(sid, userText) {
     let t = '';
     let r = null;
     try {
-      r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(150000) });
+      r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(90000) });
       t = await r.text();
     } catch (e) { log('fallback LLM error: ' + String((e && e.message) || e).slice(0, 70)); continue; }
     if (r.status !== 200) {
