@@ -613,7 +613,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
     }
   }
-  if (ctx.log && /sidebar/.test(url.pathname)) ctx.log('SIDEPATH v4 m=' + method + ' p=[' + url.pathname + '] mo=' + (mainOnlyPath ? 'Y' : 'N') + ' main=' + (userCred ? 'Y' : 'N') + ' cands=' + candidates.map((c) => acctLabel(c.email)).join('|') + ' cache=' + (pcKey ? (POLL_CACHE.has(pcKey) ? 'HIT' : 'MISS') : '-'));
+  if (mainOnlyPath && ctx.log) ctx.log('MAINONLY ' + url.pathname + ' main=' + (userCred ? 'Y' : 'N') + ' cands=' + candidates.map((c) => acctLabel(c.email)).join('|'));
   if (!candidates.length) {
     res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ error: { message: 'tidak ada akun pool tersedia' } }));
@@ -733,9 +733,9 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
       if (creditErr) {
         // Akun ini kehabisan kredit -> tandai supaya tidak dicoba lagi.
-        if (cred.email && ctx.markExhausted) ctx.markExhausted(cred.email);
+        if (cred.email && ctx.markExhausted && !/main|user/i.test(String(cred.email))) ctx.markExhausted(cred.email);
         // Akun sesi/agen/proyek: klaim check-in (+400 poin) lalu ulangi dengan AKUN YANG SAMA.
-        if ((sid || agentFlow || projectFlow) && cred.email && ctx.topUp && !topUpTried) {
+        if ((sid || agentFlow || projectFlow || mainOnlyPath) && cred.email && ctx.topUp && !topUpTried) {
           topUpTried = true;
           const tu = await ctx.topUp(cred.email);
           if (tu && tu.claimed) {

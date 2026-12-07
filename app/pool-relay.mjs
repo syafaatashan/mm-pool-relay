@@ -373,6 +373,30 @@ try { userCookies = JSON.parse(fs.readFileSync(USER_COOKIES_FILE, 'utf8')); } ca
 // agent.minimax.io. Solusi: single-flight + cache token last-good.
 let userRefreshPromise = null;
 let lastGoodUser = null;
+// Klaim check-in HARIAN untuk akun utama (gratis, +400 poin).
+// Akun utama dikecualikan dari sweep pool (refresh token single-use), tapi
+// klaim cukup pakai token OAuth yang sudah ada -> tidak ada race refresh.
+// Tanpa ini: kredit akun utama habis -> request metadata dibalas 1008 -> relay
+// jatuh ke akun pool -> history relay != agent.minimax.io.
+async function topUpMain() {
+  const uc = await userCred();
+  if (!uc) return { ok: false, claimed: false, reason: 'token_tidak_ada' };
+  const q = 'client=desktop&device_platform=web&biz_id=3&app_id=3001&version_code=22201&unix=' + Math.floor(Date.now() / 1000) + '&timezone_offset=28800&timezone_id=Asia%2FMakassar&lang=en&sys_language=en&uuid=mm-pool-relay&device_id=mm-pool-relay&os_name=Windows&browser_name=chrome&device_memory=8&cpu_core_num=8&browser_language=en-US&browser_platform=Win32&screen_width=1280&screen_height=720';
+  try {
+    const st = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/signin/status?' + q, { headers: { Authorization: 'Bearer ' + uc.token, accept: 'application/json' }, signal: AbortSignal.timeout(20000) }).then((r) => r.json()).catch(() => null);
+    const days = (st && st.data && st.data.days) || [];
+    const today = days.find((d) => d.is_today);
+    if (today && Number(today.status || 0) === 3) return { ok: true, claimed: false, reason: 'sudah_diklaim' };
+    const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/signin/claim?' + q, { method: 'POST', headers: { Authorization: 'Bearer ' + uc.token, accept: 'application/json', 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(20000) });
+    const j = await r.json().catch(() => null);
+    const d = (j && j.data) || {};
+    const points = Number(d.points || 0);
+    const res = Number(d.claim_result || 0);
+    if (points > 0) { log('akun utama klaim check-in +' + points + ' poin'); return { ok: true, claimed: true, points: points }; }
+    if (res === 2) return { ok: true, claimed: false, reason: 'sudah_diklaim' };
+    return { ok: false, claimed: false, reason: 'claim_result=' + res };
+  } catch (e) { return { ok: false, claimed: false, reason: String((e && e.message) || e).slice(0, 80) }; }
+}
 async function userCred() {
   if (!userOAuth || !userOAuth.accessToken) return lastGoodUser;
   const exp = Number(userOAuth.expiresAtMs || 0);
@@ -817,7 +841,7 @@ const APP_CTX = {
   mergeCreds: (n) => mergeCreds(n),
   mergeTree: () => mergeTree(),
   pinnedCred: async () => { const c = await pinnedCred(); return c ? { email: c.email, token: c.token } : null; },
-  topUp: async (email) => checkin.claimFor(email),
+  topUp: async (email) => (/main|user/i.test(String(email)) ? topUpMain() : checkin.claimFor(email)),
   markExhausted: (email) => { try { poolMod.markPoolExhausted(DIR, email, 0); } catch (e) {} },
   credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
   agentOwner: (id) => agentOwnerOf(id),
@@ -2339,6 +2363,9 @@ server.listen(PORT, HOST, () => {
   if (checkin.cfg.enabled && checkin.cfg.intervalMs > 0) {
     const ciTick = async () => {
       try {
+        // Akun utama juga klaim check-in harian (+400, gratis) -> kreditnya tidak
+        // habis -> path history (sidebar/tree/project) dijawab akun utama.
+        try { const tm = await topUpMain(); if (tm && tm.claimed) log('check-in akun utama: +' + tm.points + ' poin'); } catch (e) {}
         const s = checkin.summary();
         if (!s.pending || s.pending <= 0) return;
         log('check-in scheduler: ' + s.pending + ' akun belum klaim hari ini -> sweep');
