@@ -375,28 +375,37 @@ async function poolAnswer(sid, userText) {
   const lastLine = lines.length ? String(lines[lines.length - 1]) : '';
   if (ut && lastLine !== 'user: ' + ut) lines.push('user: ' + ut);
   const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna.\n\n' + lines.slice(-16).join('\n');
-  const pc = await poolCred({ rotate: true });
-  if (!pc) return null;
-  const rec = tokenRaw(pc.email);
-  if (!rec) return null;
   const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 2048, stream: false, messages: [{ role: 'user', content: prompt }] };
   const raw = JSON.stringify(body);
+  // Tanpa header signature: jalur LLM upstream menolak kalau ada signature palsu
+  // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
   const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
   u.searchParams.set('client', 'desktop');
-  // TANPA header signature: jalur LLM upstream menolak kalau ada signature palsu
-  // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
-  const h = { Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'application/json' };
-  const r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(150000) });
-  const t = await r.text();
-  if (r.status !== 200) log('fallback LLM http=' + r.status + ' ' + t.slice(0, 160).replace(/[A-Za-z0-9_-]{40,}/g, 'X'));
-  let j = null; try { j = JSON.parse(t); } catch (e) {}
-  let text = '';
-  try { for (const b of ((j && j.content) || [])) if (b && typeof b.text === 'string') text += b.text; } catch (e) {}
-  if (!text) text = String((j && (j.output_text || (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content))) || '');
-  text = String(text || '').trim();
-  if (!text) return null;
-  log('turn dilayani relay (kredit pool ' + String(pc.email).slice(0, 4) + '***) ' + text.length + ' char');
-  return { text: text, account: pc.email };
+  // Rotasi sampai 3 akun pool: token pool bisa mati (401) -> jangan gagalkan turn.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const pc = await poolCred({ rotate: true });
+    if (!pc) return null;
+    const rec = tokenRaw(pc.email);
+    if (!rec) continue;
+    const h = { Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'application/json' };
+    let t = '';
+    let r = null;
+    try {
+      r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(150000) });
+      t = await r.text();
+    } catch (e) { log('fallback LLM error: ' + String((e && e.message) || e).slice(0, 70)); continue; }
+    if (r.status !== 200) { log('fallback LLM http=' + r.status + ' akun=' + String(pc.email).slice(0, 4) + '*** ' + t.slice(0, 120).replace(/[A-Za-z0-9_-]{40,}/g, 'X')); continue; }
+    let j = null; try { j = JSON.parse(t); } catch (e) {}
+    let text = '';
+    try { for (const b of ((j && j.content) || [])) if (b && typeof b.text === 'string') text += b.text; } catch (e) {}
+    if (!text) text = String((j && (j.output_text || (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content))) || '');
+    text = String(text || '').trim();
+    if (!text) { log('fallback LLM jawaban kosong (akun ' + String(pc.email).slice(0, 4) + '***)'); continue; }
+    if (/^(50110|insufficient)/i.test(text)) { log('fallback LLM dikembalikan teks error, coba akun lain'); continue; }
+    log('turn dilayani relay (kredit pool ' + String(pc.email).slice(0, 4) + '***) ' + text.length + ' char');
+    return { text: text, account: pc.email };
+  }
+  return null;
 }
 function sidFromUrl(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
