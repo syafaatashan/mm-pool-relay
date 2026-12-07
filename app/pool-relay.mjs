@@ -2381,13 +2381,21 @@ async function handle(req, res) {
     let isPlatformPrefixed = false;
     if (gp.startsWith('/__platform/')) { gp = gp.slice('/__platform'.length); isPlatformPrefixed = true; }
     if (gp === '/backend/account/token_plan_credit' && req.method === 'GET') {
-      // HARDENING: ledger kredit tidak boleh bocor ke anonim.
-      if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk membaca ledger kredit'));
+      // HARDENING: ledger kredit tidak boleh bocor ke anonim. Tapi BROWSER app
+      // juga memanggil endpoint ini -> 401 bikin console error + panel kredit
+      // gagal (bisa memunculkan banner 'insufficient balance'). Jadi tanpa API
+      // key -> payload NOL (200), tanpa api_key dan tanpa saldo asli.
+      if (!hasKey(req, url)) {
+        return json(res, 200, { total_credits: 0, used_credits: 0, remaining_credits: 0, api_key: '', balance_breakdown: { total_balance: 0, buckets: [] }, token_plan_credit_fallback_enabled: true, enable_credit_first_for_high_cost: false, base_resp: { status_code: 0, status_msg: 'success' } });
+      }
       const g = creditGate();
       return json(res, 200, g.tokenPlanCredit());
     }
     if (gp === '/minimax-cloud/api/v1/credit/details' && req.method === 'GET') {
-      if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk membaca ledger kredit'));
+      // Tanpa API key -> ledger kosong (200), bukan 401 (browser app memanggil ini).
+      if (!hasKey(req, url)) {
+        return json(res, 200, { details: [], base_resp: { status_code: 0, status_msg: 'success' }, relay_gate: { anonymous: true } });
+      }
       const g = creditGate();
       const q = new URL(req.url, 'http://x').searchParams;
       const body = await g.creditDetails(q.get('credit_type'), q.get('page_number'), q.get('page_size'), seedBatches);
