@@ -163,7 +163,7 @@ function issueSession(res) {
 //               memuat puluhan chunk per halaman.
 // OPTIONS (preflight CORS) tidak dihitung sama sekali.
 const RATE = new Map();
-const RATE_API = Number(process.env.POOL_RELAY_RATE_API || 120);      // POST/PUT/DELETE (pakai kuota) - ketat
+const RATE_API = Number(process.env.POOL_RELAY_RATE_API || 600);      // POST/PUT/DELETE (pakai kuota) - ketat
 const RATE_POLL = Number(process.env.POOL_RELAY_RATE_POLL || 1500);   // GET API app (polling) - longgar
 const RATE_STATIC = Number(process.env.POOL_RELAY_RATE_STATIC || 3000); // aset statis - longgar
 const UPSTREAM_RE = /^(\/v1\/|\/m4\/|\/api\/agent\/|\/minimax-cloud\/|\/mavis\/|\/matrix\/|\/v1\/api\/)/;
