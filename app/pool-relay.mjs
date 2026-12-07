@@ -374,9 +374,12 @@ async function poolAnswer(sid, userText) {
   const raw = JSON.stringify(body);
   const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
   u.searchParams.set('client', 'desktop');
-  const h = Object.assign({ Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'application/json' }, signHeaders(u.pathname + u.search, raw));
+  // TANPA header signature: jalur LLM upstream menolak kalau ada signature palsu
+  // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
+  const h = { Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'application/json' };
   const r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(150000) });
   const t = await r.text();
+  if (r.status !== 200) log('fallback LLM http=' + r.status + ' ' + t.slice(0, 160).replace(/[A-Za-z0-9_-]{40,}/g, 'X'));
   let j = null; try { j = JSON.parse(t); } catch (e) {}
   let text = '';
   try { for (const b of ((j && j.content) || [])) if (b && typeof b.text === 'string') text += b.text; } catch (e) {}
