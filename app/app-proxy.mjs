@@ -112,6 +112,52 @@ const AGENT_OWNER = new Map();
 // probing akun tiap poll = container 0,1 vCPU kewalahan -> 502 dari tunnel.
 const AGENT_CACHE = new Map();
 const AGENT_CACHE_TTL = Number(process.env.POOL_RELAY_AGENT_CACHE_TTL || 120000);
+// ===== CACHE POLLING (GRP) =====
+// App web MCode mem-poll endpoint yang sama tiap ~6 dtk (questionnaire/pending,
+// capabilities, project, sidebar, agent/get). Tanpa cache, origin (0,1 vCPU) jenuh
+// -> Cloudflare 502 Bad gateway. Cache TTL pendek per key: hapus beban upstream
+// tanpa mengubah semantik data (data polling app memang statis beberapa detik).
+const POLL_CACHE = new Map();
+const POLL_CACHE_MAX = 600;
+const POLL_DROP_PARAMS = ['unix', 'x-timestamp', 'token', 'yy', 'x-signature', '_', 'ts', 'cb', 'rnd', 'timestamp', 'zone', 'timezone_offset'];
+const POLL_TTL_RULES = [
+  [/\/interaction\/capabilities$/, 60000],
+  [/\/agent\/get$/, 60000],
+  [/questionnaire\/pending$/, 4000],
+  [/\/sidebar\/session$/, 30000],
+  [/\/project\//, 60000],
+  [/\/notifications$/, 30000],
+  [/\/channel\/connections$/, 60000],
+  [/\/skill$/, 60000],
+  [/\/config$/, 300000],
+  [/pinned-items-order$/, 300000],
+  [/\/background-tasks$/, 2000],
+  [/\/queue$/, 3000],
+  [/\/input-summaries$/, 5000],
+];
+function pollTtl(pathname) {
+  for (const r of POLL_TTL_RULES) if (r[0].test(pathname)) return r[1];
+  return 0;
+}
+function pollKey(method, url, bodyText) {
+  const u = new URL(url.href);
+  const keep = [];
+  for (const kv of u.searchParams.entries()) { if (!POLL_DROP_PARAMS.includes(kv[0])) keep.push(kv[0] + '=' + kv[1]); }
+  keep.sort();
+  const b = (bodyText && bodyText.length < 300) ? bodyText : '';
+  return method + ' ' + u.pathname + ' ' + keep.join('&') + ' ' + b;
+}
+// Label akun tanpa email penuh (log + header tidak boleh membocorkan identitas akun).
+function acctLabel(email) {
+  const e = String(email || '');
+  if (!e || e === 'anon') return 'anon';
+  if (/main|user/i.test(e)) return 'main';
+  return 'pool-' + e.slice(0, 2) + '***';
+}
+function pollCacheSet(key, body, status) {
+  POLL_CACHE.set(key, { body: body, status: status || 200, at: Date.now() });
+  while (POLL_CACHE.size > POLL_CACHE_MAX) { const k0 = POLL_CACHE.keys().next().value; POLL_CACHE.delete(k0); }
+}
 function agentIdOf(url, bodyBuf) {
   const m = String(url.pathname).match(/^\/minimax-cloud\/api\/v1\/agent\/(\d+)/);
   if (m) return m[1];
@@ -397,8 +443,11 @@ export async function handleAppProxy(req, res, url, ctx) {
     || /\/v1\/messages$/.test(url.pathname)
     || /\/v1\/chat\/completions$/.test(url.pathname)
     || /\/minimax-cloud\/api\/v1\/agent\//.test(url.pathname)
-    || /\/minimax-cloud\/api\/v1\/events/.test(url.pathname);
-  if (agentFlow && agentId && method === 'POST') {
+    || /\/minimax-cloud\/api\/v1\/events/.test(url.pathname)
+    // capabilities = endpoint yang MEMAKAI KREDIT (bukti: 5,69 kredit per panggil).
+    // Harus dilayani AKUN POOL, kalau tidak kredit akun utama terkuras tiap poll.
+    || /\/minimax-cloud\/api\/v1\/interaction\/capabilities/.test(url.pathname);
+  if (agentFlow && agentId && method === 'POST' && !/\/session$/.test(url.pathname)) {
     const ahit = AGENT_CACHE.get(agentId);
     if (ahit && Date.now() - ahit.at < AGENT_CACHE_TTL) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -430,6 +479,25 @@ export async function handleAppProxy(req, res, url, ctx) {
   let downgraded = false;
   let bodyOut = bodyBuf;
   let urlOut = url;
+  // ===== CREATE SESSION -> AKUN POOL (AGENT ID DI-REWRITE) =====
+  // FAKTA (terbukti live 2026-12-07): sesi cloud DIMILIKI akun yang membuatnya.
+  // Sesi yang dibuat dengan bearer akun utama => setiap turn di sesi itu membakar
+  // kredit akun utama. Solusi: rewrite agent id ke milik akun pool yang dipilih,
+  // lalu buat sesi pakai bearer pool -> sesi milik pool -> turn dibayar pool.
+  const isAgentSession = method === 'POST' && /^\/minimax-cloud\/api\/v1\/agent\/[^/]+\/session$/.test(url.pathname);
+  const isSessionCreate = isAgentSession || (method === 'POST' && /^\/minimax-cloud\/api\/v1\/session$/.test(url.pathname));
+  let poolAcc = null;
+  let poolAgentFor = null;
+  // ===== CACHE POLLING: jawab dari cache kalau masih segar (hemat origin) =====
+  const pcTtl = pollTtl(url.pathname);
+  const pcKey = pcTtl > 0 ? pollKey(method, url, bodyText) : null;
+  if (pcKey) {
+    const hit = POLL_CACHE.get(pcKey);
+    if (hit && Date.now() - hit.at < pcTtl) {
+      res.writeHead(hit.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-cache': 'HIT', 'x-relay-ms': String(Date.now() - t0) });
+      return res.end(hit.body);
+    }
+  }
   if (wantsM4 && !m4Ready) {
     if (bodyBuf) {
       const bt = bodyBuf.toString('utf8');
@@ -477,7 +545,19 @@ export async function handleAppProxy(req, res, url, ctx) {
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
     // TAPI hanya untuk flow biasa: untuk agent/project akun identitas harus jadi #1,
     // kalau last-good (akun pool acak) mendahului -> project/agent list dijawab akun yg salah.
-    if (runPath) {
+    if (isAgentSession) {
+      // BUAT SESI -> AKUN POOL. Sesi cloud milik akun pembuatnya: sesi yang dibuat
+      // pakai bearer akun utama akan membakar kredit akun utama tiap turn.
+      // Agent id di-rewrite ke milik akun pool -> sesi lahir milik pool.
+      const pa = devCred || (await ctx.pinnedCred()) || ((await ctx.candidateCreds(1))[0]) || null;
+      if (pa) {
+        poolAcc = pa;
+        poolAgentFor = (ctx.agentIdFor ? await ctx.agentIdFor(pa.email) : null) || null;
+        candidates.push(pa);
+      }
+      if (userCred) candidates.push(userCred);
+      candidates.push(...(await ctx.candidateCreds(3)));
+    } else if (runPath) {
       // Jalur agent-run/chat (di sinilah kredit的消费) -> AKUN POOL.
       // Kredit type-2 akun utama tidak tersedot oleh traffic relay.
       const pc0 = await ctx.pinnedCred();
@@ -514,12 +594,29 @@ export async function handleAppProxy(req, res, url, ctx) {
   for (const cred of candidates) {
     try {
       let h = Object.assign({}, headers, { 'accept-encoding': 'identity', 'x-forwarded-host': url.host, 'x-forwarded-proto': 'https' });
-      let target = UPSTREAM + urlOut.pathname + urlOut.search;
+      // Create session: pakai agent id milik akun kandidat (kalau ada) -> sesi lahir milik akun itu.
+      let pPath = urlOut.pathname;
+      let pBody = bodyOut;
+      // Create session: agent id di-rewrite ke milik AKUN KANDIDAT ini -> sesi lahir
+      // milik akun itu (bukan akun yang punya agent id kiriman client).
+      if (isSessionCreate && cred.email && ctx.agentIdFor) {
+        const aid = await ctx.agentIdFor(cred.email);
+        if (aid) {
+          if (isAgentSession) pPath = '/minimax-cloud/api/v1/agent/' + encodeURIComponent(aid) + '/session';
+          if (pBody) {
+            try {
+              const jj = JSON.parse(pBody.toString('utf8'));
+              if (jj && jj.name) { jj.name = aid; pBody = Buffer.from(JSON.stringify(jj), 'utf8'); }
+            } catch (e) {}
+          }
+        }
+      }
+      let target = UPSTREAM + pPath + urlOut.search;
       if (cred.gid) h['X-Group-Id'] = cred.gid;
       if (cred.webToken) {
         // token web hanya diterima lewat header/query 'token' + signature
         const rt = retoken(urlOut, cred.token);
-        h = Object.assign({}, h, signHeaders(rt.query, bodyOut ? bodyOut.toString('utf8') : ''));
+        h = Object.assign({}, h, signHeaders(rt.query, pBody ? pBody.toString('utf8') : ''));
         h['token'] = cred.token;
         delete h['authorization'];
         target = UPSTREAM + rt.href;
@@ -544,8 +641,8 @@ export async function handleAppProxy(req, res, url, ctx) {
         const apiRes = await ctx.apiModeUpstream(url.pathname + url.search, bodyBuf);
         if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }
-      if (ctx.log) ctx.log('UP ' + String((cred && cred.email) || 'anon').slice(0, 6) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
-      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
+      if (ctx.log) ctx.log('UP ' + acctLabel(cred && cred.email) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
+      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: pBody || undefined });
       // Deteksi error KREDIT: MiniMax balas HTTP 200 + base_resp.status_code 1008/50110
       // ("insufficient balance"). Kalau tidak dicek di body, error-nya lolos ke user
       // padahal masih ada 1.900 akun pool lain yang punya kredit.
@@ -569,12 +666,14 @@ export async function handleAppProxy(req, res, url, ctx) {
             const txt = await upstream.text();
             if (isCreditErrorText(txt)) creditErr = true;
             upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
-            if (agentId && agentFlow) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
+            if (agentId && agentFlow && !/\/session$/.test(url.pathname)) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
+            let bizOk2 = true;
             if ((agentFlow || projectFlow) && !creditErr) {
-              let bizOk = true;
-              try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk = false; } catch (e) {}
-              if (!bizOk) { lastErr = '200 agent_business_error'; upstream = null; continue; }
+              try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk2 = false; } catch (e) {}
+              if (!bizOk2) { lastErr = '200 agent_business_error'; upstream = null; continue; }
             }
+            // Simpan ke cache polling (hanya kalau bisnisnya sukses).
+            if (pcKey && !creditErr && bizOk2 && upstream.status === 200 && txt.length < 400000) pollCacheSet(pcKey, txt, 200);
           } catch (e) {}
         }
       }
@@ -586,8 +685,8 @@ export async function handleAppProxy(req, res, url, ctx) {
           topUpTried = true;
           const tu = await ctx.topUp(cred.email);
           if (tu && tu.claimed) {
-            if (ctx.log) ctx.log('UP ' + String((cred && cred.email) || 'anon').slice(0, 6) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
-      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
+            if (ctx.log) ctx.log('UP ' + acctLabel(cred && cred.email) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
+      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: pBody || undefined });
             if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid) ctx.recordSession(sid, cred.email); break; }
           }
         }
@@ -604,7 +703,8 @@ export async function handleAppProxy(req, res, url, ctx) {
         usedCred = cred;
         LAST_GOOD = { cred: cred, at: Date.now() };
         if (sid && cred.email) ctx.recordSession(sid, cred.email);
-        if (agentId && cred.email && ctx.recordAgentOwner) ctx.recordAgentOwner(agentId, cred.email);
+        const agentIdEff = (isSessionCreate && cred.email && ctx.agentIdFor) ? (await ctx.agentIdFor(cred.email)) || agentId : agentId;
+        if (agentIdEff && cred.email && ctx.recordAgentOwner) ctx.recordAgentOwner(agentIdEff, cred.email);
         break;
       }
       lastErr = upstream.status + (upstream.status === 403 ? ' ownership_denied' : upstream.status === 402 ? ' insufficient_credit' : ' invalid_token');
@@ -629,7 +729,7 @@ export async function handleAppProxy(req, res, url, ctx) {
 
   const out = pickHeaders(upstream);
   // Diagnostik: akun mana yang melayani request (email disensor).
-  out['x-relay-account'] = String((usedCred && usedCred.email) || '').slice(0, 4) + '***';
+  out['x-relay-account'] = acctLabel(usedCred && usedCred.email);
   if (softSpec) {
     let body = null;
     let good = false;
@@ -661,11 +761,9 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
   if (isCreate && upstream.status === 200) {
     try {
-    const hkey = 'html:' + url.pathname;
-    const hit = HTML_CACHE.get(hkey);
-    let txt = null;
-    if (hit && Date.now() - hit.at < HTML_TTL) txt = hit.txt;
-    if (txt === null) { txt = await upstream.text(); HTML_CACHE.set(hkey, { txt: txt, at: Date.now() }); }
+    // Resp create-session TIDAK boleh di-cache: cache mengembalikan session_id yang
+    // sama untuk setiap create -> app memakai ulang sesi lama.
+    const txt = await upstream.text();
       let j = null; try { j = JSON.parse(txt); } catch (e) {}
       const s2 = j && (j.session_id || (j.data && j.data.session_id));
       if (s2) ctx.recordSession(String(s2), usedCred.email);

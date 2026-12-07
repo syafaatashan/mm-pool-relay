@@ -517,6 +517,32 @@ async function credForEmail(email) {
   } catch (e) {}
   return null;
 }
+// Agent id milik sebuah akun pool (dipakai untuk rewrite saat create session).
+// Session cloud milik akun yang membuatnya; agent id harus milik akun yang sama.
+const AGENT_ID_CACHE = new Map();
+async function agentIdFor(email) {
+  if (!email) return null;
+  const hit = AGENT_ID_CACHE.get(email);
+  if (hit && Date.now() - hit.at < 6 * 3600 * 1000) return hit.id;
+  let rec = tokenOf(email);
+  if (!rec) {
+    // Akun utama: tokennya di user-oauth.json, bukan di pool tokens.
+    if (/main|user/i.test(String(email))) {
+      const uc = await userCred();
+      if (uc && uc.token) rec = { email: email, token: uc.token };
+    }
+  }
+  if (!rec) return null;
+  try {
+    const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/agent?client=desktop', { headers: { Authorization: 'Bearer ' + rec.token, accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+    const j = await r.json().catch(() => null);
+    const list = (j && (j.agents || (j.data && j.data.agents))) || [];
+    const pick = list.find((a) => String(a.agent_role) === 'mavis') || list.find((a) => String(a.agent_role) === 'chat') || list[0];
+    const id = pick ? String(pick.name || pick.agent_id || pick.id || '') : '';
+    if (id) AGENT_ID_CACHE.set(email, { id: id, at: Date.now() });
+    return id || null;
+  } catch (e) { return null; }
+}
 async function deviceCred(key) {
   if (!key) return null;
   const list = poolAccountList();
@@ -734,6 +760,7 @@ const APP_CTX = {
   markExhausted: (email) => { try { poolMod.markPoolExhausted(DIR, email, 0); } catch (e) {} },
   credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
   agentOwner: (id) => (id ? (agentOwners[String(id)] || null) : null),
+  agentIdFor: (email) => agentIdFor(email),
   recordAgentOwner: (id, email) => { if (!id || !email) return; agentOwners[String(id)] = email; saveAgentOwners(); },
   userCred: () => userCred(),
   ownerCred: (sid) => ownerCred(sid),
