@@ -625,7 +625,11 @@ export async function handleAppProxy(req, res, url, ctx) {
           if (pBody) {
             try {
               const jj = JSON.parse(pBody.toString('utf8'));
-              if (jj && jj.name) { jj.name = aid; pBody = Buffer.from(JSON.stringify(jj), 'utf8'); }
+              if (jj && jj.name) jj.name = aid;
+              // parent_session_id milik akun lain -> upstream balas 1406010061
+              // (session ownership denied). Sesi turunan harus dibuat tanpa induk.
+              if (jj && jj.parent_session_id && acctLabel(cred.email) !== 'main') delete jj.parent_session_id;
+              pBody = Buffer.from(JSON.stringify(jj), 'utf8');
             } catch (e) {}
           }
         }
