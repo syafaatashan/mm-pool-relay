@@ -436,6 +436,8 @@ export async function handleAppProxy(req, res, url, ctx) {
   // Jalur project: daftar project & isi project HARUS dari akun yang sama,
   // kalau tidak history project kosong (project milik akun lain).
   const projectFlow = /\/project(\/|$)/.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname) || !!url.searchParams.get('project_id');
+  // Path yang WAJIB dijawab akun utama (identitas UI): sidebar/history/tree/project.
+  const mainOnlyPath = /\/sidebar\/session$/.test(url.pathname) || url.pathname === TREE_PATH || /\/project\//.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname) || /\/matrix\/api\/v1\/user\/profile/.test(url.pathname);
   // Jalur yang KONSUMSI KREDIT (agent-run/chat). Harus dilayani AKUN POOL,
   // supaya kredit type-2 akun utama tidak terkuras oleh traffic relay.
   const runPath = /\/matrix\/api\/v1\/chat\//.test(url.pathname)
@@ -583,6 +585,11 @@ export async function handleAppProxy(req, res, url, ctx) {
       candidates.push(...(await ctx.candidateCreds(4)));
     } else if (userCred) {
       // Metadata app (tree, projects, membership, config) -> akun utama.
+      if (mainOnlyPath) {
+        // History/tree/project WAJIB dari akun utama (identitas UI). Kalau jatuh
+        // ke akun pool, isinya beda -> history relay != agent.minimax.io.
+        candidates.push(userCred);
+      } else {
       candidates.push(userCred);
       if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
       const d = await ctx.dedicatedCred();
@@ -758,6 +765,13 @@ export async function handleAppProxy(req, res, url, ctx) {
       // Semua kandidat gagal (mis. token pool baru expired setelah restart) -> balas soft-ok, bukan 502.
       const body1 = softOkBody(url.pathname) || JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, data: {} });
       APP_SOFT.set(url.pathname, { body: body1, at: Date.now(), ttl: 300000 });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(body1);
+    }
+    if (mainOnlyPath) {
+      // Akun utama tidak bisa jawab (mis. token expired & refresh gagal) ->
+      // balas kosong, JANGAN pakai akun pool (history jadi beda).
+      const body1 = JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, sessions: [], data: [], list: [], has_more: false, next_cursor: '' });
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(body1);
     }

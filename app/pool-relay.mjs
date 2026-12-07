@@ -368,19 +368,37 @@ let userOAuth = null;
 let userCookies = null;
 try { userOAuth = JSON.parse(fs.readFileSync(USER_OAUTH_FILE, 'utf8')); } catch (e) {}
 try { userCookies = JSON.parse(fs.readFileSync(USER_COOKIES_FILE, 'utf8')); } catch (e) {}
+// Refresh token sifatnya single-use: beberapa refresh paralel = hanya satu yg
+// berhasil, sisanya null -> metadata jatuh ke akun pool -> history relay !=
+// agent.minimax.io. Solusi: single-flight + cache token last-good.
+let userRefreshPromise = null;
+let lastGoodUser = null;
 async function userCred() {
-  if (!userOAuth || !userOAuth.accessToken) return null;
+  if (!userOAuth || !userOAuth.accessToken) return lastGoodUser;
   const exp = Number(userOAuth.expiresAtMs || 0);
-  if (!exp || exp - 120000 > Date.now()) return { email: 'user@main', token: userOAuth.accessToken };
-  try {
-    const om = await import('./lib/oauth.mjs');
-    const c = await om.refreshAccessToken(userOAuth.refreshToken);
-    userOAuth = { accessToken: c.accessToken, refreshToken: c.refreshToken || userOAuth.refreshToken, expiresAtMs: c.expiresAtMs, at: Date.now() };
-    try { fs.writeFileSync(USER_OAUTH_FILE, JSON.stringify(userOAuth, null, 2), 'utf8'); } catch (e) {}
-    log('token akun utama di-refresh');
-    return { email: 'user@main', token: userOAuth.accessToken };
-  } catch (e) { log('token akun utama gagal di-refresh: ' + String((e && e.message) || e).slice(0, 60)); }
-  return null;
+  if (!exp || exp - 120000 > Date.now()) {
+    lastGoodUser = { email: 'user@main', token: userOAuth.accessToken };
+    return lastGoodUser;
+  }
+  if (userRefreshPromise) {
+    const c = await userRefreshPromise.catch(() => null);
+    if (c && c.accessToken) return { email: 'user@main', token: c.accessToken };
+    return lastGoodUser;
+  }
+  userRefreshPromise = (async () => {
+    try {
+      const om = await import('./lib/oauth.mjs');
+      const c = await om.refreshAccessToken(userOAuth.refreshToken);
+      userOAuth = { accessToken: c.accessToken, refreshToken: c.refreshToken || userOAuth.refreshToken, expiresAtMs: c.expiresAtMs, at: Date.now() };
+      try { fs.writeFileSync(USER_OAUTH_FILE, JSON.stringify(userOAuth, null, 2), 'utf8'); } catch (e) {}
+      log('token akun utama di-refresh');
+      return userOAuth;
+    } catch (e) { log('token akun utama gagal di-refresh: ' + String((e && e.message) || e).slice(0, 60)); return null; }
+  })();
+  const c = await userRefreshPromise.catch(() => null);
+  userRefreshPromise = null;
+  if (c && c.accessToken) { lastGoodUser = { email: 'user@main', token: c.accessToken }; return lastGoodUser; }
+  return lastGoodUser;
 }
 // Identitas yang ditampilkan UI (dikunci ke akun utama).
 const APP_IDENT_FILE = path.join(DIR, 'app-identity.json');
