@@ -154,6 +154,10 @@ function acctLabel(email) {
   if (/main|user/i.test(e)) return 'main';
   return 'pool-' + e.slice(0, 2) + '***';
 }
+// Respons TERAKHIR dari akun utama untuk path history (sidebar/tree/project).
+// Dipakai saat kredit akun utama habis: history relay tetap milik user
+// (jangan diisi sesi akun pool -> "history relay != agent.minimax.io").
+const MAIN_LAST_GOOD = new Map();
 function pollCacheSet(key, body, status) {
   POLL_CACHE.set(key, { body: body, status: status || 200, at: Date.now() });
   while (POLL_CACHE.size > POLL_CACHE_MAX) { const k0 = POLL_CACHE.keys().next().value; POLL_CACHE.delete(k0); }
@@ -728,6 +732,10 @@ export async function handleAppProxy(req, res, url, ctx) {
             if (agentId && agentFlow && bizOk2 && !/\/session$/.test(url.pathname)) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
             // Simpan ke cache polling (hanya kalau bisnisnya sukses).
             if (pcKey && !creditErr && bizOk2 && upstream.status === 200 && txt.length < 400000) pollCacheSet(pcKey, txt, 200);
+            // Simpan respons terakhir dari akun utama untuk path history.
+            if (mainOnlyPath && !creditErr && bizOk2 && upstream.status === 200 && /main|user/i.test(String(cred.email || ''))) {
+              MAIN_LAST_GOOD.set(url.pathname, { body: txt, at: Date.now() });
+            }
           } catch (e) {}
         }
       }
@@ -749,7 +757,8 @@ export async function handleAppProxy(req, res, url, ctx) {
         try { await upstream.body && upstream.body.cancel(); } catch (e) {}
         upstream = null;
         // Jangan sampai kandidat habis: tarik akun pool lain yang belum habis.
-        if (candidates.length < 40) candidates.push(...(await ctx.candidateCreds(20)));
+        // TAPI path history TIDAK boleh dilayani akun pool (history jadi beda).
+        if (!mainOnlyPath && candidates.length < 40) candidates.push(...(await ctx.candidateCreds(20)));
         continue;
       }
       // 403 = sesi milik akun lain, 402 = kredit akun ini habis, 401 = token tak valid
@@ -775,8 +784,15 @@ export async function handleAppProxy(req, res, url, ctx) {
       return res.end(body1);
     }
     if (mainOnlyPath) {
-      // Akun utama tidak bisa jawab (mis. token expired & refresh gagal) ->
-      // balas kosong, JANGAN pakai akun pool (history jadi beda).
+      // Akun utama tidak bisa jawab (kredit habis / token expired) ->
+      // balas respons terakhir milik akun utama (history tetap milik user),
+      // JANGAN pakai akun pool (history jadi beda).
+      const lg = MAIN_LAST_GOOD.get(url.pathname);
+      if (lg) {
+        if (ctx.log) ctx.log('MAINLASTGOOD ' + url.pathname + ' umur=' + Math.round((Date.now() - lg.at) / 1000) + ' dtk');
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-main-cache': 'STALE' });
+        return res.end(lg.body);
+      }
       const body1 = JSON.stringify({ base_resp: { status_code: 0, status_msg: 'ok' }, sessions: [], data: [], list: [], has_more: false, next_cursor: '' });
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(body1);
