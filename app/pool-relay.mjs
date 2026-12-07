@@ -381,8 +381,9 @@ async function poolAnswer(sid, userText) {
   // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
   const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
   u.searchParams.set('client', 'desktop');
-  // Rotasi sampai 3 akun pool: token pool bisa mati (401) -> jangan gagalkan turn.
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  // Rotasi sampai 12 akun pool: banyak token pool di container masih basi
+  // (diperbarui bertahap oleh sweep check-in) -> jangan gagalkan turn.
+  for (let attempt = 1; attempt <= 12; attempt++) {
     const pc = await poolCred({ rotate: true });
     if (!pc) return null;
     const rec = tokenRaw(pc.email);
@@ -394,7 +395,11 @@ async function poolAnswer(sid, userText) {
       r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(150000) });
       t = await r.text();
     } catch (e) { log('fallback LLM error: ' + String((e && e.message) || e).slice(0, 70)); continue; }
-    if (r.status !== 200) { log('fallback LLM http=' + r.status + ' akun=' + String(pc.email).slice(0, 4) + '*** ' + t.slice(0, 120).replace(/[A-Za-z0-9_-]{40,}/g, 'X')); continue; }
+    if (r.status !== 200) {
+      if (r.status === 401 || r.status === 403) markBadAccount(pc.email);
+      log('fallback LLM http=' + r.status + ' akun=' + String(pc.email).slice(0, 4) + '*** ' + t.slice(0, 120).replace(/[A-Za-z0-9_-]{40,}/g, 'X'));
+      continue;
+    }
     let j = null; try { j = JSON.parse(t); } catch (e) {}
     let text = '';
     try { for (const b of ((j && j.content) || [])) if (b && typeof b.text === 'string') text += b.text; } catch (e) {}
