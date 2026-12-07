@@ -613,7 +613,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
     }
   }
-  if (mainOnlyPath && ctx.log) ctx.log('MAINONLY v3 ' + url.pathname + ' main=' + (userCred ? 'Y' : 'N') + ' cands=' + candidates.map((c) => acctLabel(c.email)).join('|'));
+  if (ctx.log && /sidebar/.test(url.pathname)) ctx.log('SIDEPATH v4 m=' + method + ' p=[' + url.pathname + '] mo=' + (mainOnlyPath ? 'Y' : 'N') + ' main=' + (userCred ? 'Y' : 'N') + ' cands=' + candidates.map((c) => acctLabel(c.email)).join('|') + ' cache=' + (pcKey ? (POLL_CACHE.has(pcKey) ? 'HIT' : 'MISS') : '-'));
   if (!candidates.length) {
     res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ error: { message: 'tidak ada akun pool tersedia' } }));
