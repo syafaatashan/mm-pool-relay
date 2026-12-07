@@ -261,8 +261,11 @@ export async function handleAppProxy(req, res, url, ctx) {
       // (502/530). App akan reconnect sendiri tanpa error console.
       const maxLife = setTimeout(() => { try { res.end(); } catch (e) {} }, 5000);
       try {
+        // Stream events = channel realtime app -> pakai AKUN POOL (kredit type-2 pool),
+        // bukan akun utama (kreditnya tidak boleh tersedot).
+        const pcE = await ctx.pinnedCred();
         const ucE = ctx.userCred ? await ctx.userCred() : null;
-        const credE = ucE ? ucE : await ctx.poolCred();
+        const credE = pcE ? pcE : (ucE ? ucE : await ctx.poolCred());
         if (!credE) { try { res.end(); } catch (e) {} return; }
         // Beat SEBELUM panggil upstream: kalau upstream menggantung, stream tetap hidup (anti 524).
         beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) {} }, 15000);
@@ -393,7 +396,8 @@ export async function handleAppProxy(req, res, url, ctx) {
     || /\/mavis\/api\/v1\/llm/.test(url.pathname)
     || /\/v1\/messages$/.test(url.pathname)
     || /\/v1\/chat\/completions$/.test(url.pathname)
-    || /\/minimax-cloud\/api\/v1\/agent\//.test(url.pathname);
+    || /\/minimax-cloud\/api\/v1\/agent\//.test(url.pathname)
+    || /\/minimax-cloud\/api\/v1\/events/.test(url.pathname);
   if (agentFlow && agentId && method === 'POST') {
     const ahit = AGENT_CACHE.get(agentId);
     if (ahit && Date.now() - ahit.at < AGENT_CACHE_TTL) {
