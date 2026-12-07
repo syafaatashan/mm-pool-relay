@@ -257,6 +257,9 @@ export async function handleAppProxy(req, res, url, ctx) {
     try { res.write(': ping\n\n'); } catch (e) {}
     (async () => {
       let beat = null;
+      // Stream ditutup setelah 5 dtk: banyak stream SSE panjang bikin tunnel kewalahan
+      // (502/530). App akan reconnect sendiri tanpa error console.
+      const maxLife = setTimeout(() => { try { res.end(); } catch (e) {} }, 5000);
       try {
         const ucE = ctx.userCred ? await ctx.userCred() : null;
         const credE = ucE ? ucE : await ctx.poolCred();
@@ -276,6 +279,7 @@ export async function handleAppProxy(req, res, url, ctx) {
         }
       } catch (e) {}
       if (beat) clearInterval(beat);
+      try { clearTimeout(maxLife); } catch (e) {}
       try { res.end(); } catch (e) {}
     })();
     return;
