@@ -549,6 +549,10 @@ export async function handleAppProxy(req, res, url, ctx) {
       if (c0) candidates.push(c0);
       candidates.push(...(await ctx.candidateCreds(2)));
     }
+  } else if (mainOnlyPath) {
+    // Path history (sidebar/tree/project/profile): WAJIB akun utama (identitas UI).
+    // Jangan pakai owner sesi -> sidebar berisi sesi akun pool -> history beda.
+    if (userCred) candidates.push(userCred);
   } else if (sid) {
     // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
     // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
@@ -738,8 +742,27 @@ export async function handleAppProxy(req, res, url, ctx) {
           else upstream = new Response(fc.body, { status: 200, headers: upstream.headers });
         } else if (isTextual) {
           try {
-            const txt = await upstream.text();
+            let txt = await upstream.text();
             lastTxt = txt;
+            // SIDEBAR: gabung sesi yang dibuat lewat relay (sesi milik pool) ->
+            // percakapan baru user tetap terlihat di sidebar relay.
+            if (url.pathname === '/minimax-cloud/api/v1/sidebar/session' && !creditErr && ctx.sessionRecord && ctx.relaySessionIds) {
+              try {
+                const j2 = JSON.parse(txt);
+                const list2 = j2 && j2.sessions;
+                if (Array.isArray(list2)) {
+                  const have = new Set(list2.map((s) => String(((s || {}).session_id) || '')));
+                  const relIds = (ctx.relaySessionIds() || []).slice(-30);
+                  const extra = [];
+                  for (const sid2 of relIds) {
+                    if (!sid2 || have.has(String(sid2))) continue;
+                    const rec = await ctx.sessionRecord(sid2);
+                    if (rec && rec.session_id) { extra.push(rec); have.add(String(rec.session_id)); }
+                  }
+                  if (extra.length) { j2.sessions = list2.concat(extra); txt = JSON.stringify(j2); }
+                }
+              } catch (e) {}
+            }
             if (isCreditErrorText(txt)) creditErr = true;
             upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
             let bizOk2 = true;

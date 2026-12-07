@@ -914,6 +914,15 @@ const APP_CTX = {
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
   relaySessionIds: () => Object.keys(appSessions),
+  sessionRecord: async (sid) => {
+    const ow = ownerCred(sid);
+    if (!ow) return null;
+    try {
+      const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '?client=desktop', { headers: { Authorization: 'Bearer ' + ow.token, accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+      const j = await r.json().catch(() => null);
+      return (j && j.session) || null;
+    } catch (e) { return null; }
+  },
 };
 async function poolCredForSession(sid) {
   // Sesi cloud milik akun pool tertentu: pakai bearer pemilik sesi itu.
