@@ -435,14 +435,8 @@ async function mergeCreds(n) {
 async function ownerCred(sid) {
   const email = appSessions[sid] || sessionOwners[sid];
   if (!email) return null;
-  const now = Date.now();
-  const rec = (poolTokens() || {})[email];
-  if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > now)) return { email, token: rec.accessToken };
-  try {
-    const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
-    const ex = (extra || {})[email];
-    if (ex && ex.accessToken && (!ex.expiresAtMs || ex.expiresAtMs - 60000 > now)) return { email, token: ex.accessToken, webToken: !!ex.webToken };
-  } catch (e) {}
+  const raw = tokenRaw(email);
+  if (raw) return raw;
   return null;
 }
 function recordSession(sid, email) {
@@ -464,6 +458,20 @@ const DEVICE_FILE = path.join(DIR, 'app-device-accounts.json');
 let deviceAccounts = {};
 try { deviceAccounts = JSON.parse(fs.readFileSync(DEVICE_FILE, 'utf8')) || {}; } catch (e) {}
 function saveDevices() { try { fs.writeFileSync(DEVICE_FILE, JSON.stringify(deviceAccounts)); } catch (e) {} }
+// Token mentah TANPA gate expiry: dipakai untuk lookup owner sesi/agent.
+// Kalau tokennya benar-benar mati, upstream yang menolak (401) dan pemanggil
+// rotasi ke akun lain - bukan dianggap "tidak ada" (dari situ owner hilang
+// -> cascade ke akun lain -> 502 / tagihan balik ke akun utama).
+function tokenRaw(email) {
+  const prec = (poolTokens() || {})[email];
+  if (prec && prec.accessToken) return { email: email, token: prec.accessToken };
+  try {
+    const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
+    const ex = (extra || {})[email];
+    if (ex && ex.accessToken) return { email: email, token: ex.accessToken, webToken: !!ex.webToken };
+  } catch (e) {}
+  return null;
+}
 function tokenOf(email) {
   const now = Date.now();
   const rec = (poolTokens() || {})[email];
@@ -508,7 +516,7 @@ function deterministicAccount(key) {
 }
 async function credForEmail(email) {
   if (!email) return null;
-  let cred = tokenOf(email);
+  let cred = tokenRaw(email);
   if (cred) return cred;
   if (/main|user/i.test(String(email))) {
     const uc = await userCred();
