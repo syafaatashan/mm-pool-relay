@@ -597,7 +597,11 @@ export async function handleAppProxy(req, res, url, ctx) {
       try {
         {
           const rem = await ctx.mainCreditRemaining();
-          if (rem < 5) {
+          // POOL_RELAY_POOL_TURN=always -> credit usage SELALU dari api key terpadu
+          // (kredit 1.900 akun pool). 'auto' (default) -> pakai pool hanya saat
+          // kredit akun utama tidak cukup, jadi tool/agent server-side ikut jalan.
+          const poolTurn = String(process.env.POOL_RELAY_POOL_TURN || 'auto').toLowerCase();
+          if (poolTurn === 'always' || rem < 5) {
             const utxt = userContentOf(bodyBuf);
             const ans = await ctx.poolAnswer(sid, utxt);
             if (ans && ans.text) {
