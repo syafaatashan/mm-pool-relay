@@ -600,6 +600,9 @@ export async function handleAppProxy(req, res, url, ctx) {
       candidates.push(...(await ctx.candidateCreds(2)));
       }
     } else {
+      // Tanpa kredensial akun utama: path history TIDAK boleh dilayani akun pool
+      // (isi berbeda -> history relay != agent.minimax.io).
+      if (!mainOnlyPath) {
       if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
       const d = await ctx.dedicatedCred();
       if (d) candidates.push(d);
@@ -607,6 +610,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       const c = await ctx.poolCred();
       if (c) candidates.push(c);
       candidates.push(...(await ctx.candidateCreds(2)));
+      }
     }
   }
   if (!candidates.length) {
