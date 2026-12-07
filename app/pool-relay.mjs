@@ -298,6 +298,94 @@ try { appSessions = JSON.parse(fs.readFileSync(APP_SESS_FILE, 'utf8')) || {}; } 
 function saveAppSessions() {
   try { fs.writeFileSync(APP_SESS_FILE, JSON.stringify(appSessions), 'utf8'); } catch (e) {}
 }
+// ---------- FALLBACK: TURN DILAYANI RELAY, DIBAYAR KREDIT POOL ----------
+// Sesi tetap milik akun cookies user (tidak dipindah). Tapi kalau kredit type-2
+// akun utama habis, cloud runner MiniMax balas 50110 -> chat mati.
+// Fallback: relay menjalankan turnnya sendiri lewat LLM pool (api key terpadu),
+// konteks diambil dari sesi milik akun utama.
+const RELAY_STORE_FILE = path.join(DIR, 'app-relay-store.json');
+let relayStore = {};
+try { relayStore = JSON.parse(fs.readFileSync(RELAY_STORE_FILE, 'utf8')) || {}; } catch (e) { relayStore = {}; }
+function saveRelayStore() { try { fs.writeFileSync(RELAY_STORE_FILE, JSON.stringify(relayStore), 'utf8'); } catch (e) {} }
+function relayStoreAdd(sid, role, content) {
+  const k = String(sid);
+  const arr = relayStore[k] || (relayStore[k] = []);
+  arr.push({ role: role, content: String(content || '').slice(0, 4000), ts: Date.now() });
+  while (arr.length > 40) arr.shift();
+  saveRelayStore();
+}
+function relayStoreGet(sid) { return relayStore[String(sid)] || []; }
+let mainCreditCache = { at: 0, rem: -1 };
+async function mainCreditRemaining() {
+  if (Date.now() - mainCreditCache.at < 60000) return mainCreditCache.rem;
+  const uc = await userCred();
+  if (!uc) { mainCreditCache = { at: Date.now(), rem: 0 }; return 0; }
+  try {
+    const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/credit/details?client=web&page_size=100', { headers: { Authorization: 'Bearer ' + uc.token, accept: 'application/json' }, signal: AbortSignal.timeout(25000) });
+    const j = await r.json().catch(() => null);
+    const d = ((j && j.details) || []).filter((x) => Number(x.credit_type) === 2);
+    mainCreditCache = { at: Date.now(), rem: d.reduce((s, x) => s + Number(x.remaining_amount || 0), 0) };
+  } catch (e) { mainCreditCache = { at: Date.now(), rem: mainCreditCache.rem }; }
+  return mainCreditCache.rem;
+}
+async function cloudCall3(token, method, p, body) {
+  const u = new URL('https://agent.minimax.io' + p);
+  const raw = body === undefined ? '' : JSON.stringify(body);
+  const h = Object.assign({ Authorization: 'Bearer ' + token, accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'MiniMaxAgent' }, signHeaders(u.pathname + u.search, raw));
+  const r = await fetch(u.toString(), { method, headers: h, body: body === undefined ? undefined : raw, signal: AbortSignal.timeout(45000) });
+  const t = await r.text();
+  let j = null; try { j = JSON.parse(t); } catch (e) {}
+  return { status: r.status, json: j, text: t };
+}
+async function mainOwnsSession(sid) {
+  const uc = await userCred();
+  if (!uc) return false;
+  try {
+    const r = await cloudCall3(uc.token, 'GET', '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '?client=desktop');
+    const br = (r.json && r.json.base_resp) || {};
+    if (Number(br.status_code || 0) !== 0) return false;
+    return !!(r.json && r.json.session);
+  } catch (e) { return false; }
+}
+// Jawab pakai LLM dari akun pool (kredit type-2), konteks dari sesi akun utama.
+async function poolAnswer(sid, userText) {
+  const uc = await userCred();
+  const lines = [];
+  try {
+    if (uc) {
+      const r = await cloudCall3(uc.token, 'GET', '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message?client=desktop&limit=20');
+      const msgs = (r.json && (r.json.messages || (r.json.data && r.json.messages))) || [];
+      for (const m of msgs) {
+        const role = m && m.role;
+        if (role !== 'user' && role !== 'assistant') continue;
+        const t = String((m && m.msg_content) || '').trim();
+        if (t) lines.push(role + ': ' + t);
+      }
+    }
+  } catch (e) {}
+  for (const m of relayStoreGet(sid)) lines.push(m.role + ': ' + m.content);
+  lines.push('user: ' + String(userText || ''));
+  const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna.\n\n' + lines.slice(-16).join('\n');
+  const pc = await poolCred({ rotate: true });
+  if (!pc) return null;
+  const rec = tokenRaw(pc.email);
+  if (!rec) return null;
+  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 2048, stream: false, messages: [{ role: 'user', content: prompt }] };
+  const raw = JSON.stringify(body);
+  const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
+  u.searchParams.set('client', 'desktop');
+  const h = Object.assign({ Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'application/json' }, signHeaders(u.pathname + u.search, raw));
+  const r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(150000) });
+  const t = await r.text();
+  let j = null; try { j = JSON.parse(t); } catch (e) {}
+  let text = '';
+  try { for (const b of ((j && j.content) || [])) if (b && typeof b.text === 'string') text += b.text; } catch (e) {}
+  if (!text) text = String((j && (j.output_text || (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content))) || '');
+  text = String(text || '').trim();
+  if (!text) return null;
+  log('turn dilayani relay (kredit pool ' + String(pc.email).slice(0, 4) + '***) ' + text.length + ' char');
+  return { text: text, account: pc.email };
+}
 function sidFromUrl(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
   const m2 = url.search.match(/[?&]session_id=([^&]+)/) || url.search.match(/[?&]sessionId=([^&]+)/);
@@ -913,6 +1001,11 @@ const APP_CTX = {
   userCred: () => userCred(),
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
+  mainOwnsSession: (sid) => mainOwnsSession(sid),
+  mainCreditRemaining: () => mainCreditRemaining(),
+  poolAnswer: (sid, userText) => poolAnswer(sid, userText),
+  relayStoreAdd: (sid, role, content) => relayStoreAdd(sid, role, content),
+  relayStoreGet: (sid) => relayStoreGet(sid),
   relaySessionIds: () => Object.keys(appSessions),
   sessionRecord: async (sid) => {
     const ow = ownerCred(sid);

@@ -222,6 +222,28 @@ async function peekStream(upstream) {
   });
   return { head: head, body: body };
 }
+// Isi pesan dari body request (SendMessageReq.content).
+function userContentOf(bodyBuf) {
+  try { const j = JSON.parse((bodyBuf || Buffer.alloc(0)).toString('utf8')); return String(j.content || j.text || ''); } catch (e) { return ''; }
+}
+// Balas turn sebagai SSE frame gaya MiniMax (dipakai fallback kredit pool).
+function sendPoolTurn(res, userText, answer) {
+  const ms = Date.now();
+  const turnId = crypto.randomUUID();
+  const qk = 'turn:' + turnId;
+  const hex = () => crypto.randomBytes(8).toString('hex');
+  const frames = [
+    { type: 10 },
+    { type: 'query_collapse_view', query_collapse_view: { force_expanded: false, processing_started_at_ms: ms, query_key: qk, current_turn_id: turnId } },
+    { type: 2, agent_message: { msg_id: String(ms) + '01', role: 'user', msg_type: 1, msg_content: userText, timestamp: ms, source: 'api' }, source: 'api' },
+    { type: 6, agent_message_chunk: { msg_id: 'msg-' + hex(), chunk_index: 0, finish: true, finish_reason: 'stop', timestamp: ms, role: 'assistant', turn_id: turnId, query_key: qk } },
+    { type: 2, agent_message: { msg_id: 'msg-' + hex(), role: 'assistant', msg_type: 1, msg_content: answer, timestamp: ms, source: 'api' }, source: 'api' }
+  ];
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-relay-pool-llm': '1' });
+  for (const fr of frames) { try { res.write('data:' + JSON.stringify(fr) + '\n\n'); } catch (e) {} }
+  try { res.end(); } catch (e) {}
+  return true;
+}
 function sidFrom(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
   const m2 = url.search.match(/[?&]session_id=([^&]+)/) || url.search.match(/[?&]sessionId=([^&]+)/);
@@ -721,6 +743,21 @@ export async function handleAppProxy(req, res, url, ctx) {
           try {
             let txt = await upstream.text();
             lastTxt = txt;
+            // Daftar pesan: gabung pesan yang dilayani relay (fallback pool).
+            if (ctx.relayStoreGet && /\/session\/[^/]+\/message$/.test(url.pathname)) {
+              const extra = ctx.relayStoreGet(sid || '') || [];
+              if (extra.length) {
+                try {
+                  const j4 = JSON.parse(txt);
+                  const arr4 = (j4 && (j4.messages || (j4.data && j4.data.messages))) || [];
+                  if (Array.isArray(arr4) && arr4.length) {
+                    const have = new Set(arr4.map((m) => String((m || {}).msg_content || '')));
+                    const add = extra.filter((m) => !have.has(String(m.content || ''))).map((m) => ({ msg_id: 'relay-' + m.ts + '-' + Math.random().toString(36).slice(2, 8), role: m.role, msg_type: 1, msg_content: m.content, timestamp: m.ts }));
+                    if (add.length) { if (j4.messages) j4.messages = arr4.concat(add); else if (j4.data && j4.data.messages) j4.data.messages = arr4.concat(add); txt = JSON.stringify(j4); }
+                  }
+                } catch (e) {}
+              }
+            }
             // SIDEBAR: gabung sesi yang dibuat lewat relay (sesi milik pool) ->
             // percakapan baru user tetap terlihat di sidebar relay.
             if (url.pathname === '/minimax-cloud/api/v1/sidebar/session' && !creditErr && ctx.sessionRecord && ctx.relaySessionIds) {
