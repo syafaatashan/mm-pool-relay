@@ -625,13 +625,21 @@ export async function handleAppProxy(req, res, url, ctx) {
           if (pBody) {
             try {
               const jj = JSON.parse(pBody.toString('utf8'));
-              if (jj && jj.name) jj.name = aid;
-              // parent_session_id milik akun lain -> upstream balas 1406010061
-              // (session ownership denied). Sesi turunan harus dibuat tanpa induk.
-              if (jj && jj.parent_session_id && acctLabel(cred.email) !== 'main') delete jj.parent_session_id;
-              pBody = Buffer.from(JSON.stringify(jj), 'utf8');
+              const isMainAcc = acctLabel(cred.email) === 'main';
+              if (!isMainAcc) {
+                // Sesi milik POOL -> body MINIMAL (name + title). Field lain
+                // (parent_session_id, workspace_dir, session_id, ...) milik akun
+                // lain -> upstream balas 1406010061 session ownership denied.
+                const keep = { name: aid };
+                if (jj && jj.title) keep.title = String(jj.title).slice(0, 120);
+                pBody = Buffer.from(JSON.stringify(keep), 'utf8');
+              } else if (jj && jj.name) {
+                jj.name = aid;
+                pBody = Buffer.from(JSON.stringify(jj), 'utf8');
+              }
             } catch (e) {}
           }
+          if (isSessionCreate && ctx.log) ctx.log('CREATE-REQ ' + acctLabel(cred.email) + ' url=' + pPath + ' body=' + String(pBody ? pBody.toString('utf8') : '').slice(0, 200));
         }
       }
       let target = UPSTREAM + pPath + urlOut.search;
