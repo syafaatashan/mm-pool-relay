@@ -642,11 +642,16 @@ export async function handleAppProxy(req, res, url, ctx) {
           if (isSessionCreate && ctx.log) ctx.log('CREATE-REQ ' + acctLabel(cred.email) + ' url=' + pPath + ' body=' + String(pBody ? pBody.toString('utf8') : '').slice(0, 200));
         }
       }
+      // URL untuk upstream: pakai path hasil rewrite (bukan path asli).
+      let urlForUp = urlOut;
+      if (pPath !== urlOut.pathname) {
+        try { const u3 = new URL(urlOut.href); u3.pathname = pPath; urlForUp = u3; } catch (e) {}
+      }
       let target = UPSTREAM + pPath + urlOut.search;
       if (cred.gid) h['X-Group-Id'] = cred.gid;
       if (cred.webToken) {
         // token web hanya diterima lewat header/query 'token' + signature
-        const rt = retoken(urlOut, cred.token);
+        const rt = retoken(urlForUp, cred.token);
         h = Object.assign({}, h, signHeaders(rt.query, pBody ? pBody.toString('utf8') : ''));
         h['token'] = cred.token;
         delete h['authorization'];
@@ -661,7 +666,7 @@ export async function handleAppProxy(req, res, url, ctx) {
         delete h['x-timestamp'];
         delete h['unix'];
         try {
-          const u2 = new URL(urlOut.href);
+          const u2 = new URL(urlForUp.href);
           u2.searchParams.delete('token');
           target = UPSTREAM + u2.pathname + u2.search;
         } catch (e) {}
