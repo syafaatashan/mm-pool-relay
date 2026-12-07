@@ -544,6 +544,7 @@ export async function handleAppProxy(req, res, url, ctx) {
         const apiRes = await ctx.apiModeUpstream(url.pathname + url.search, bodyBuf);
         if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }
+      if (ctx.log) ctx.log('UP ' + String((cred && cred.email) || 'anon').slice(0, 6) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
       // Deteksi error KREDIT: MiniMax balas HTTP 200 + base_resp.status_code 1008/50110
       // ("insufficient balance"). Kalau tidak dicek di body, error-nya lolos ke user
@@ -585,7 +586,8 @@ export async function handleAppProxy(req, res, url, ctx) {
           topUpTried = true;
           const tu = await ctx.topUp(cred.email);
           if (tu && tu.claimed) {
-            upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
+            if (ctx.log) ctx.log('UP ' + String((cred && cred.email) || 'anon').slice(0, 6) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
+      upstream = await ctx.fetchUpstream(target, { method, headers: h, body: bodyOut || undefined });
             if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid) ctx.recordSession(sid, cred.email); break; }
           }
         }
