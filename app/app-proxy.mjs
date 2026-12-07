@@ -473,24 +473,22 @@ export async function handleAppProxy(req, res, url, ctx) {
     // GET: pakai akun last-good dulu -> token tidak di-refresh tiap request + cache upstream hit.
     // TAPI hanya untuk flow biasa: untuk agent/project akun identitas harus jadi #1,
     // kalau last-good (akun pool acak) mendahului -> project/agent list dijawab akun yg salah.
-    if (userCred) {
-      // AKUN UTAMA melayani semua flow app: agent list, project, pembuatan sesi, chat.
+    if (runPath) {
+      // Jalur agent-run/chat (di sinilah kredit的消费) -> AKUN POOL.
+      // Kredit type-2 akun utama tidak tersedot oleh traffic relay.
+      const pc0 = await ctx.pinnedCred();
+      if (pc0) candidates.push(pc0);
+      candidates.push(...(await ctx.candidateCreds(4)));
+    } else if (userCred) {
+      // Metadata app (tree, projects, membership, config) -> akun utama.
       candidates.push(userCred);
-    } else if (agentFlow || projectFlow) {
-      // 1) Kalau agent id sudah punya pemilik known -> pakai akun itu (konsisten).
-      const knownOwner = agentId && ctx.agentOwner ? await ctx.agentOwner(agentId) : null;
-      if (knownOwner && ctx.credForEmail) {
-        const co = await ctx.credForEmail(knownOwner);
-        if (co) candidates.push(co);
-      }
-      // 2) Akun identitas UI (pinned) jadi kandidat berikutnya.
-      const pc = await ctx.pinnedCred();
-      if (pc) candidates.push(pc);
+      if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
+      const d = await ctx.dedicatedCred();
+      if (d) candidates.push(d);
       if (devCred) candidates.push(devCred);
-      const d0 = await ctx.dedicatedCred();
-      if (d0) candidates.push(d0);
-      // 3) Probe pool lebih luas: agent id bisa milik akun mana pun.
-      candidates.push(...(await ctx.candidateCreds(12)));
+      const c = await ctx.poolCred();
+      if (c) candidates.push(c);
+      candidates.push(...(await ctx.candidateCreds(2)));
     } else {
       if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
       const d = await ctx.dedicatedCred();
