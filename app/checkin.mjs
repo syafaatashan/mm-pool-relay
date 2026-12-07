@@ -148,11 +148,11 @@ export function createCheckinService(opts) {
   const cfg = {
     enabled: String(process.env.POOL_RELAY_CHECKIN || '1') !== '0',
     intervalMs: Number(process.env.POOL_RELAY_CHECKIN_INTERVAL_MS || 15 * 60 * 1000),
-    concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 2),
+    concurrency: Number(process.env.POOL_RELAY_CHECKIN_CONCURRENCY || 1),
     maxPerRun: Number(process.env.POOL_RELAY_CHECKIN_MAX_PER_RUN || 2500),
     retryBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_RETRY_MS || 60 * 60 * 1000),
     noTodayBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_NOTODAY_MS || 6 * 60 * 60 * 1000),
-    delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 120)
+    delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 700)
   };
   // Adaptive throttle: ukur lag event-loop. Container 0,1 vCPU -> saat relay melayani
   // request user, sweep otomatis melambat supaya app tidak ikut lambat.
@@ -290,10 +290,10 @@ export function createCheckinService(opts) {
         const i = idx++;
         if (i >= todo.length) return;
         // Busy guard: relay sedang melayani request user -> sweep mundur (anti 502 dari Cloudflare).
-        for (let w = 0; w < 15; w++) {
+        for (let w = 0; w < 30; w++) {
           const busy = typeof opts.busy === 'function' ? Number(opts.busy() || 0) : 0;
-          if (!busy || busy <= 1) break;
-          await sleep(1000);
+          if (!busy) break;
+          await sleep(1500);
         }
         const email = todo[i];
         const row = { email: maskEmail(email), at: Date.now() };
