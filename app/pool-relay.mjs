@@ -850,6 +850,7 @@ const APP_CTX = {
   userCred: () => userCred(),
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),
+  relaySessionIds: () => Object.keys(appSessions),
 };
 async function poolCredForSession(sid) {
   // Sesi cloud milik akun pool tertentu: pakai bearer pemilik sesi itu.

@@ -408,9 +408,16 @@ export async function handleAppProxy(req, res, url, ctx) {
           const jt = JSON.parse(tTree);
           const mine = (jt && jt.sessions) || [];
           const poolSess = await ctx.mergeTree();
+          // Tree: hanya sesi yang dibuat lewat relay (bukan 200+ sesi junk dari
+          // semua akun pool) -> history relay == agent.minimax.io.
+          const relIds = new Set(ctx.relaySessionIds ? ctx.relaySessionIds() : []);
+          const poolSel = (poolSess || []).filter((s) => {
+            const sid2 = String((((s || {}).session || {}).session_id) || '');
+            return sid2 && relIds.has(sid2);
+          });
           const seen = new Set();
           const all = [];
-          for (const s of [...mine, ...poolSess]) {
+          for (const s of [...mine, ...poolSel]) {
             const sid2 = String((((s || {}).session || {}).session_id) || '');
             if (sid2 && seen.has(sid2)) continue;
             if (sid2) seen.add(sid2);
