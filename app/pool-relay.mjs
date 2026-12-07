@@ -310,7 +310,7 @@ function saveRelayStore() { try { fs.writeFileSync(RELAY_STORE_FILE, JSON.string
 function relayStoreAdd(sid, role, content) {
   const k = String(sid);
   const arr = relayStore[k] || (relayStore[k] = []);
-  arr.push({ role: role, content: String(content || '').slice(0, 4000), ts: Date.now() });
+  arr.push({ role: role, content: String(content || '').slice(0, 60000), ts: Date.now() });
   while (arr.length > 40) arr.shift();
   saveRelayStore();
 }
@@ -400,7 +400,7 @@ async function poolAnswer(sid, userText) {
     let t = '';
     let r = null;
     try {
-      r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(90000) });
+      r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(95000) });
       t = await r.text();
     } catch (e) { log('fallback LLM error: ' + String((e && e.message) || e).slice(0, 70)); continue; }
     if (r.status !== 200) {
@@ -414,6 +414,7 @@ async function poolAnswer(sid, userText) {
     if (!text) text = String((j && (j.output_text || (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content))) || '');
     text = String(text || '').trim();
     if (!text) { log('fallback LLM jawaban kosong (akun ' + String(pc.email).slice(0, 4) + '***)'); continue; }
+    if (j && j.stop_reason === 'max_tokens') log('fallback LLM TERPOTONG (max_tokens 8192) jawaban=' + text.length + ' char');
     if (/^(50110|insufficient)/i.test(text)) { log('fallback LLM dikembalikan teks error, coba akun lain'); continue; }
     log('turn dilayani relay (kredit pool ' + String(pc.email).slice(0, 4) + '***) ' + text.length + ' char');
     return { text: text, account: pc.email };
