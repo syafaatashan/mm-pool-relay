@@ -622,6 +622,8 @@ export async function handleAppProxy(req, res, url, ctx) {
   }
 
   const out = pickHeaders(upstream);
+  // Diagnostik: akun mana yang melayani request (email disensor).
+  out['x-relay-account'] = String((usedCred && usedCred.email) || '').slice(0, 4) + '***';
   if (softSpec) {
     let body = null;
     let good = false;
