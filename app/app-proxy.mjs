@@ -784,6 +784,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(body1);
     }
+    if (ctx.log) ctx.log('MAINFAIL ' + url.pathname + ' err=' + lastErr + ' cands=' + candidates.map((c) => acctLabel(c.email)).join('|') + ' txt=' + String(lastTxt).slice(0, 300));
     if (mainOnlyPath) {
       // Akun utama tidak bisa jawab (kredit habis / token expired) ->
       // balas respons terakhir milik akun utama (history tetap milik user),
