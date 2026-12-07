@@ -454,7 +454,10 @@ export async function handleAppProxy(req, res, url, ctx) {
   const seed = (ctx.m4Seed ? await ctx.m4Seed() : null) || null;
   const m4Ready = !!(ctx.m4Ready && ctx.m4Ready());
   const bodyText = bodyBuf ? bodyBuf.toString('utf8') : '';
-  const wantsM4 = /"model"\s*:\s*"MiniMax-M4"/i.test(bodyText) || /model=MiniMax-M4/i.test(url.search);
+  // Deteksi M4 harus LEBAR: app web kirim model sebagai OBJEK
+  // ({"model":{"model_id":"MiniMax-M4",...}}). Regex lama hanya cocok
+  // model string -> M4 lolos ke upstream -> 50110 insufficient balance (M-Plan).
+  const wantsM4 = /MiniMax-M4/i.test(bodyText) || /model=MiniMax-M4/i.test(url.search);
   const isEntitlement = url.pathname === '/matrix/api/v1/commerce/get_membership_info';
   // Jalur agent/sesi: agent id milik satu akun -> daftar agent & pembuatan sesi HARUS akun sama.
   const agentFlow = /^\/minimax-cloud\/api\/v1\/agent(\/|$)/.test(url.pathname) || /^\/minimax-cloud\/api\/v1\/session$/.test(url.pathname);
@@ -904,15 +907,21 @@ export async function handleAppProxy(req, res, url, ctx) {
       const ctxt = await upstream.text();
       let cj = null;
       try { cj = JSON.parse(ctxt); } catch (e) {}
-      if (cj && Array.isArray(cj.models) && cj.models.length && cj.models[0] && String(cj.models[0].model_id || '') === 'MiniMax-M4') {
-        cj.models[0].model_id = FB_MODEL;
-        cj.models[0].display_name = FB_MODEL;
-        const nt = JSON.stringify(cj);
-        out['content-type'] = 'application/json; charset=utf-8';
-        out['content-length'] = Buffer.byteLength(nt);
-        out['x-relay-model-default'] = FB_MODEL;
-        res.writeHead(upstream.status, out);
-        return res.end(nt);
+      if (cj && Array.isArray(cj.models) && cj.models.length) {
+        // Semua entri model M4 -> fallback (bukan hanya yang pertama): app bisa
+        // memilih entry lain -> 50110 M-Plan.
+        let nM4 = 0;
+        for (const mm of cj.models) {
+          if (mm && String(mm.model_id || '') === 'MiniMax-M4') { mm.model_id = FB_MODEL; mm.display_name = FB_MODEL; nM4++; }
+        }
+        if (nM4) {
+          const nt = JSON.stringify(cj);
+          out['content-type'] = 'application/json; charset=utf-8';
+          out['content-length'] = Buffer.byteLength(nt);
+          out['x-relay-model-default'] = FB_MODEL;
+          res.writeHead(upstream.status, out);
+          return res.end(nt);
+        }
       }
       out['content-length'] = Buffer.byteLength(ctxt);
       res.writeHead(upstream.status, out);
