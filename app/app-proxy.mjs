@@ -584,6 +584,28 @@ export async function handleAppProxy(req, res, url, ctx) {
     // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
     // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
     const owner = await ctx.ownerCred(sid);
+    // ===== FALLBACK KREDIT POOL =====
+    // Sesi milik akun cookies user TETAP di sana (tidak dipindah). Kalau kredit
+    // type-2 akun utama habis, cloud runner MiniMax balas 50110 -> chat mati.
+    // Fallback: relay menjalankan turnnya lewat LLM api key terpadu (kredit pool).
+    const isTurnPost = method === 'POST' && /\/message$/.test(url.pathname);
+    if (isTurnPost && !owner && ctx.mainOwnsSession && ctx.mainCreditRemaining && ctx.poolAnswer) {
+      try {
+        const owns = await ctx.mainOwnsSession(sid);
+        if (owns) {
+          const rem = await ctx.mainCreditRemaining();
+          if (rem < 5) {
+            const utxt = userContentOf(bodyBuf);
+            const ans = await ctx.poolAnswer(sid, utxt);
+            if (ans && ans.text) {
+              if (ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', ans.text); }
+              if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' sisa_kredit_utama=' + rem.toFixed(2));
+              return sendPoolTurn(res, utxt, ans.text);
+            }
+          }
+        }
+      } catch (e) { if (ctx.log) ctx.log('WARN fallback pool: ' + String((e && e.message) || e).slice(0, 90)); }
+    }
     if (owner) {
       // Owner sesi (akun pool yg bikin sesi itu) -> turn & history konsisten.
       candidates.push(owner);
