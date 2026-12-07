@@ -337,14 +337,18 @@ async function cloudCall3(token, method, p, body) {
   let j = null; try { j = JSON.parse(t); } catch (e) {}
   return { status: r.status, json: j, text: t };
 }
+const MAIN_OWNS_CACHE = new Map();
 async function mainOwnsSession(sid) {
+  const hit = MAIN_OWNS_CACHE.get(String(sid));
+  if (hit && Date.now() - hit.at < 120000) return hit.own;
   const uc = await userCred();
   if (!uc) return false;
   try {
     const r = await cloudCall3(uc.token, 'GET', '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '?client=desktop');
     const br = (r.json && r.json.base_resp) || {};
-    if (Number(br.status_code || 0) !== 0) return false;
-    return !!(r.json && r.json.session);
+    const own = Number(br.status_code || 0) === 0 && !!(r.json && r.json.session);
+    MAIN_OWNS_CACHE.set(String(sid), { own: own, at: Date.now() });
+    return own;
   } catch (e) { return false; }
 }
 // Jawab pakai LLM dari akun pool (kredit type-2), konteks dari sesi akun utama.

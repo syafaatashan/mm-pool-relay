@@ -583,16 +583,19 @@ export async function handleAppProxy(req, res, url, ctx) {
   } else if (sid) {
     // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
     // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
-    const owner = await ctx.ownerCred(sid);
+    // Apakah sesi ini milik akun utama? (peta owner relay bisa basi -> jangan
+    // dipakai sebagai penentu; facts dari MiniMax yang sahih.)
+    let mainOwns = false;
+    try { mainOwns = !!(ctx.mainOwnsSession && await ctx.mainOwnsSession(sid)); } catch (e) {}
+    const owner = mainOwns ? null : await ctx.ownerCred(sid);
     // ===== FALLBACK KREDIT POOL =====
     // Sesi milik akun cookies user TETAP di sana (tidak dipindah). Kalau kredit
     // type-2 akun utama habis, cloud runner MiniMax balas 50110 -> chat mati.
     // Fallback: relay menjalankan turnnya lewat LLM api key terpadu (kredit pool).
     const isTurnPost = method === 'POST' && /\/message$/.test(url.pathname);
-    if (isTurnPost && !owner && ctx.mainOwnsSession && ctx.mainCreditRemaining && ctx.poolAnswer) {
+    if (isTurnPost && mainOwns && ctx.mainCreditRemaining && ctx.poolAnswer) {
       try {
-        const owns = await ctx.mainOwnsSession(sid);
-        if (owns) {
+        {
           const rem = await ctx.mainCreditRemaining();
           if (rem < 5) {
             const utxt = userContentOf(bodyBuf);
