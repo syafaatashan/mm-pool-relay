@@ -121,10 +121,10 @@ const POLL_CACHE = new Map();
 const POLL_CACHE_MAX = 600;
 const POLL_DROP_PARAMS = ['unix', 'x-timestamp', 'token', 'yy', 'x-signature', '_', 'ts', 'cb', 'rnd', 'timestamp', 'zone', 'timezone_offset'];
 const POLL_TTL_RULES = [
-  [/\/interaction\/capabilities$/, 60000],
-  [/\/agent\/get$/, 60000],
-  [/questionnaire\/pending$/, 4000],
-  [/\/sidebar\/session$/, 30000],
+  [/\/interaction\/capabilities$/, 90000],
+  [/\/agent\/get$/, 120000],
+  [/questionnaire\/pending$/, 15000],
+  [/\/sidebar\/session$/, 60000],
   [/\/project\//, 60000],
   [/\/notifications$/, 30000],
   [/\/channel\/connections$/, 60000],
@@ -528,6 +528,9 @@ export async function handleAppProxy(req, res, url, ctx) {
     if (owner) {
       // Owner sesi (akun pool yg bikin sesi itu) -> turn & history konsisten.
       candidates.push(owner);
+      // Fallback kalau token owner tidak valid: coba akun lain (403 akan ditolak upstream).
+      if (userCred) candidates.push(userCred);
+      candidates.push(...(await ctx.candidateCreds(2)));
     } else if (userCred) {
       // Sesi milik akun utama -> pakai akun utama (kredit dia sendiri, bukan pool).
       candidates.push(userCred);
@@ -553,6 +556,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       if (pa) {
         poolAcc = pa;
         poolAgentFor = (ctx.agentIdFor ? await ctx.agentIdFor(pa.email) : null) || null;
+        if (ctx.log) ctx.log('CREATE-SESSION target=' + acctLabel(pa.email) + ' agent=' + (poolAgentFor || 'NULL'));
         candidates.push(pa);
       }
       if (userCred) candidates.push(userCred);
@@ -560,6 +564,15 @@ export async function handleAppProxy(req, res, url, ctx) {
     } else if (runPath) {
       // Jalur agent-run/chat (di sinilah kredit的消费) -> AKUN POOL.
       // Kredit type-2 akun utama tidak tersedot oleh traffic relay.
+      // TAPI agent milik satu akun hanya bisa dilayani pemiliknya (agent milik
+      // akun utama -> pakai akun utama; kalau tidak: 1406010061 -> 502).
+      if (agentId && ctx.agentOwner && ctx.credForEmail) {
+        const ow = await ctx.agentOwner(agentId);
+        if (ow) {
+          const oc = await ctx.credForEmail(ow);
+          if (oc) candidates.push(oc);
+        }
+      }
       const pc0 = await ctx.pinnedCred();
       if (pc0) candidates.push(pc0);
       candidates.push(...(await ctx.candidateCreds(4)));
@@ -666,12 +679,13 @@ export async function handleAppProxy(req, res, url, ctx) {
             const txt = await upstream.text();
             if (isCreditErrorText(txt)) creditErr = true;
             upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
-            if (agentId && agentFlow && !/\/session$/.test(url.pathname)) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
             let bizOk2 = true;
             if ((agentFlow || projectFlow) && !creditErr) {
               try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk2 = false; } catch (e) {}
               if (!bizOk2) { lastErr = '200 agent_business_error'; upstream = null; continue; }
             }
+            // Cache respons agent yang SUKSES saja (balasan error jangan di-cache).
+            if (agentId && agentFlow && bizOk2 && !/\/session$/.test(url.pathname)) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
             // Simpan ke cache polling (hanya kalau bisnisnya sukses).
             if (pcKey && !creditErr && bizOk2 && upstream.status === 200 && txt.length < 400000) pollCacheSet(pcKey, txt, 200);
           } catch (e) {}

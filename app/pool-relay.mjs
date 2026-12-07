@@ -510,6 +510,10 @@ async function credForEmail(email) {
   if (!email) return null;
   let cred = tokenOf(email);
   if (cred) return cred;
+  if (/main|user/i.test(String(email))) {
+    const uc = await userCred();
+    if (uc && uc.token) return { email: email, token: uc.token };
+  }
   const all = Object.keys(poolTokens() || {});
   try {
     const p = await poolMod.poolCredential(DIR, { exclude: all.filter((e) => e !== email), minCredit: 1, log: () => {} });
@@ -524,13 +528,21 @@ async function agentIdFor(email) {
   if (!email) return null;
   const hit = AGENT_ID_CACHE.get(email);
   if (hit && Date.now() - hit.at < 6 * 3600 * 1000) return hit.id;
-  let rec = tokenOf(email);
+  // Token mentah (tanpa gate expiry): kalau tokennya kedaluwarsa, upstream yang
+  // menolak (401) dan pemanggil rotasi ke akun lain.
+  let rec = null;
+  const prec = (poolTokens() || {})[email];
+  if (prec && prec.accessToken) rec = { email: email, token: prec.accessToken };
   if (!rec) {
-    // Akun utama: tokennya di user-oauth.json, bukan di pool tokens.
-    if (/main|user/i.test(String(email))) {
-      const uc = await userCred();
-      if (uc && uc.token) rec = { email: email, token: uc.token };
-    }
+    try {
+      const extra = JSON.parse(fs.readFileSync(path.join(DIR, 'app-extra-accounts.json'), 'utf8'));
+      const ex = (extra || {})[email];
+      if (ex && ex.accessToken) rec = { email: email, token: ex.accessToken, webToken: !!ex.webToken };
+    } catch (e) {}
+  }
+  if (!rec && /main|user/i.test(String(email))) {
+    const uc = await userCred();
+    if (uc && uc.token) rec = { email: email, token: uc.token };
   }
   if (!rec) return null;
   try {
@@ -542,6 +554,29 @@ async function agentIdFor(email) {
     if (id) AGENT_ID_CACHE.set(email, { id: id, at: Date.now() });
     return id || null;
   } catch (e) { return null; }
+}
+// Daftar agent id milik akun utama (agar agent/get dilayani rightful owner).
+const MAIN_AGENT_CACHE = { at: 0, ids: null };
+async function mainAgentIds() {
+  if (MAIN_AGENT_CACHE.ids && Date.now() - MAIN_AGENT_CACHE.at < 6 * 3600 * 1000) return MAIN_AGENT_CACHE.ids;
+  const uc = await userCred();
+  if (!uc) return new Set();
+  try {
+    const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/agent?client=desktop', { headers: { Authorization: 'Bearer ' + uc.token, accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+    const j = await r.json().catch(() => null);
+    const list = (j && (j.agents || (j.data && j.data.agents))) || [];
+    MAIN_AGENT_CACHE.ids = new Set(list.map((a) => String(a.name || a.agent_id || a.id || '')).filter(Boolean));
+    MAIN_AGENT_CACHE.at = Date.now();
+  } catch (e) { MAIN_AGENT_CACHE.ids = new Set(); }
+  return MAIN_AGENT_CACHE.ids || new Set();
+}
+async function agentOwnerOf(id) {
+  if (!id) return null;
+  const known = agentOwners[String(id)];
+  if (known) return known;
+  const ids = await mainAgentIds();
+  if (ids.has(String(id))) return 'user@main';
+  return null;
 }
 async function deviceCred(key) {
   if (!key) return null;
@@ -759,7 +794,7 @@ const APP_CTX = {
   topUp: async (email) => checkin.claimFor(email),
   markExhausted: (email) => { try { poolMod.markPoolExhausted(DIR, email, 0); } catch (e) {} },
   credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
-  agentOwner: (id) => (id ? (agentOwners[String(id)] || null) : null),
+  agentOwner: (id) => agentOwnerOf(id),
   agentIdFor: (email) => agentIdFor(email),
   recordAgentOwner: (id, email) => { if (!id || !email) return; agentOwners[String(id)] = email; saveAgentOwners(); },
   userCred: () => userCred(),
