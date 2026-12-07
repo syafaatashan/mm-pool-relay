@@ -353,45 +353,85 @@ async function* poolAnswerStream(sid, userText) {
   const last = lines.length ? String(lines[lines.length - 1]) : '';
   if (ut && last !== 'user: ' + ut) lines.push('user: ' + ut);
   const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna. Beri jawaban lengkap dan konkret.\n\n' + lines.slice(-16).join('\n');
-  const pc = await poolCred({ rotate: true });
-  if (!pc) return;
-  const rec = tokenRaw(pc.email);
-  if (!rec) return;
   const body = { model: 'MiniMax-M3', max_tokens: 16384, stream: true, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: prompt }] };
   const raw = JSON.stringify(body);
   const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
   u.searchParams.set('client', 'desktop');
-  const h = { Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'text/event-stream' };
-  let r = null;
-  try { r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(240000) }); } catch (e) { log('fallback stream error: ' + String((e && e.message) || e).slice(0, 70)); return; }
-  if (!r.body) return;
-  const reader = r.body.getReader();
-  const dec = new TextDecoder();
-  let buf = '';
-  let got = 0;
-  for (;;) {
-    const c = await reader.read();
-    if (c.done) break;
-    buf += dec.decode(c.value, { stream: true });
-    let idx = 0;
-    for (;;) {
-      const nl = buf.indexOf('\n', idx);
-      if (nl === -1) break;
-      const line = buf.slice(idx, nl).trim();
-      idx = nl + 1;
-      if (!line.startsWith('data:')) continue;
-      const rawd = line.slice(5).trim();
-      if (!rawd || rawd === '[DONE]') continue;
-      try {
-        const j = JSON.parse(rawd);
-        const dl = j && j.delta;
-        const tx = (dl && (dl.text || dl.content)) || (j && j.content && j.content.text) || '';
-        if (typeof tx === 'string' && tx) { got += tx.length; yield tx; }
-      } catch (e) {}
+  // Rotasi sampai 12 akun pool. PENTING:
+  //  - token = pc.token (hasil refresh poolCredential, dijamin valid).
+  //    tokenRaw() bisa basi (cache memori 15 dtk) -> upstream balas 401.
+  //  - status WAJIB dicek. Sebelumnya tidak dicek -> 401 jadi "0 char" senyap.
+  //  - 0 char dari satu akun -> putar ke akun berikutnya, jangan menyerah.
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    let pc = null;
+    try { pc = await poolCred({ rotate: true }); } catch (e) { log('fallback stream poolCred error: ' + String((e && e.message) || e).slice(0, 70)); return; }
+    if (!pc) return;
+    const tok = String(pc.token || ((tokenRaw(pc.email) || {}).token) || '');
+    if (!tok) { log('fallback stream token kosong (akun ' + String(pc.email).slice(0, 4) + '***)'); continue; }
+    const h = { Authorization: 'Bearer ' + tok, 'content-type': 'application/json', accept: 'text/event-stream' };
+    let r = null;
+    try { r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(240000) }); } catch (e) { log('fallback stream error: ' + String((e && e.message) || e).slice(0, 70)); continue; }
+    if (!r.body) { log('fallback stream tanpa body (akun ' + String(pc.email).slice(0, 4) + '***)'); continue; }
+    if (r.status !== 200) {
+      if (r.status === 401 || r.status === 403) markBadAccount(pc.email);
+      let eb = '';
+      try { eb = await r.text(); } catch (e) {}
+      log('fallback stream http=' + r.status + ' akun=' + String(pc.email).slice(0, 4) + '*** ' + String(eb).slice(0, 120).replace(/[A-Za-z0-9_-]{40,}/g, 'X'));
+      continue;
     }
-    buf = buf.slice(idx);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let got = 0;
+    let stop = '';
+    for (;;) {
+      const c = await reader.read();
+      if (c.done) break;
+      buf += dec.decode(c.value, { stream: true });
+      let idx = 0;
+      for (;;) {
+        const nl = buf.indexOf('\n', idx);
+        if (nl === -1) break;
+        const line = buf.slice(idx, nl).trim();
+        idx = nl + 1;
+        if (!line.startsWith('data:')) continue;
+        const rawd = line.slice(5).trim();
+        if (!rawd || rawd === '[DONE]') continue;
+        let j = null;
+        try { j = JSON.parse(rawd); } catch (e) { continue; }
+        if (!j || typeof j !== 'object') continue;
+        const sr = String(j.stop_reason || (j.delta && j.delta.stop_reason) || (j.message_delta && j.message_delta.stop_reason) || '');
+        if (sr) stop = sr;
+        const dl = j.delta;
+        let tx = '';
+        if (dl) {
+          if (typeof dl.text === 'string') tx = dl.text;
+          else if (typeof dl.content === 'string') tx = dl.content;
+          else if (dl.content && typeof dl.content.text === 'string') tx = dl.content.text;
+        }
+        if (!tx && j.content) {
+          if (typeof j.content === 'string') tx = j.content;
+          else if (typeof j.content.text === 'string') tx = j.content.text;
+          else if (Array.isArray(j.content)) {
+            let acc = '';
+            for (const cb of j.content) if (cb && typeof cb.text === 'string') acc += cb.text;
+            tx = acc;
+          }
+        }
+        if (!tx && j.choices && j.choices[0] && j.choices[0].delta && typeof j.choices[0].delta.content === 'string') tx = j.choices[0].delta.content;
+        if (!tx && typeof j.output_text === 'string') tx = j.output_text;
+        if (!tx && typeof j.text === 'string') tx = j.text;
+        if (tx) { got += tx.length; yield tx; }
+      }
+      buf = buf.slice(idx);
+    }
+    if (got > 0) {
+      log('fallback stream selesai, ' + got + ' char' + (stop === 'max_tokens' ? ' (TERPOTONG max_tokens 16384)' : '') + ' (akun ' + String(pc.email).slice(0, 4) + '***)');
+      return;
+    }
+    log('fallback stream 0 char (akun ' + String(pc.email).slice(0, 4) + '***) -> coba akun lain');
   }
-  log('fallback stream selesai, ' + got + ' char (akun ' + String(pc.email).slice(0, 4) + '***)');
+  log('fallback stream gagal: 12 akun pool tanpa teks');
 }
 async function cloudCall3(token, method, p, body) {
   const u = new URL('https://agent.minimax.io' + p);
@@ -459,9 +499,11 @@ async function poolAnswer(sid, userText) {
   for (let attempt = 1; attempt <= 12; attempt++) {
     const pc = await poolCred({ rotate: true });
     if (!pc) return null;
-    const rec = tokenRaw(pc.email);
-    if (!rec) continue;
-    const h = { Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'application/json' };
+    // Token WAJIB dari poolCredential (fresh, dijamin valid). tokenRaw() bisa
+    // basi karena cache memori 15 dtk -> 401 yang sebelumnya tertelan diam-diam.
+    const tok = String(pc.token || ((tokenRaw(pc.email) || {}).token) || '');
+    if (!tok) continue;
+    const h = { Authorization: 'Bearer ' + tok, 'content-type': 'application/json', accept: 'application/json' };
     let t = '';
     let r = null;
     try {

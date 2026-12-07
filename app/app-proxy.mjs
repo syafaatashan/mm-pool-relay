@@ -265,6 +265,10 @@ function sendPoolTurnStream(res, userText, gen) {
         write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx++, finish: false, finish_reason: null, timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk, content: chunk } });
       }
     } catch (e) {}
+    if (!full) {
+      full = 'error: fallback LLM pool gagal - tidak ada akun pool dengan token valid (12 percobaan, 0 char).';
+      write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx++, finish: false, finish_reason: null, timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk, content: full } });
+    }
     write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx, finish: true, finish_reason: 'stop', timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk } });
     write({ type: 2, agent_message: { msg_id: msgId, role: 'assistant', msg_type: 1, msg_content: full, timestamp: Date.now(), source: 'api' }, source: 'api' });
     try { res.end(); } catch (e) {}
