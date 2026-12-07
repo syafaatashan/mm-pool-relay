@@ -336,6 +336,24 @@ export async function handleAppProxy(req, res, url, ctx) {
       try {
         const rTree = await ctx.fetchUpstream(UPSTREAM + url.pathname + url.search, { method: 'GET', headers: { authorization: 'Bearer ' + ucTree.token, accept: 'application/json' } });
         const tTree = await rTree.text();
+        try {
+          const jt = JSON.parse(tTree);
+          const mine = (jt && jt.sessions) || [];
+          const poolSess = await ctx.mergeTree();
+          const seen = new Set();
+          const all = [];
+          for (const s of [...mine, ...poolSess]) {
+            const sid2 = String((((s || {}).session || {}).session_id) || '');
+            if (sid2 && seen.has(sid2)) continue;
+            if (sid2) seen.add(sid2);
+            all.push(s);
+          }
+          jt.sessions = all;
+          jt.has_more = false;
+          jt.next_cursor = '';
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          return res.end(JSON.stringify(jt));
+        } catch (e) {}
         res.writeHead(rTree.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
         return res.end(tTree);
       } catch (e) {}
@@ -369,6 +387,13 @@ export async function handleAppProxy(req, res, url, ctx) {
   // Jalur project: daftar project & isi project HARUS dari akun yang sama,
   // kalau tidak history project kosong (project milik akun lain).
   const projectFlow = /\/project(\/|$)/.test(url.pathname) || /\/projects(\/|$)/.test(url.pathname) || !!url.searchParams.get('project_id');
+  // Jalur yang KONSUMSI KREDIT (agent-run/chat). Harus dilayani AKUN POOL,
+  // supaya kredit type-2 akun utama tidak terkuras oleh traffic relay.
+  const runPath = /\/matrix\/api\/v1\/chat\//.test(url.pathname)
+    || /\/mavis\/api\/v1\/llm/.test(url.pathname)
+    || /\/v1\/messages$/.test(url.pathname)
+    || /\/v1\/chat\/completions$/.test(url.pathname)
+    || /\/minimax-cloud\/api\/v1\/agent\//.test(url.pathname);
   if (agentFlow && agentId && method === 'POST') {
     const ahit = AGENT_CACHE.get(agentId);
     if (ahit && Date.now() - ahit.at < AGENT_CACHE_TTL) {
@@ -428,11 +453,12 @@ export async function handleAppProxy(req, res, url, ctx) {
     // PERCAKAPAN PINNED: satu akun per sesi. Ganti akun di tengah sesi = 403 ownership_denied
     // dan conversation ID terus berganti. Account switch DILARANG saat ada session id.
     const owner = await ctx.ownerCred(sid);
-    if (userCred) {
-      // Akun utama = pemilik semua sesi user -> JANGAN pernah pindah akun (riwayat utuh).
-      candidates.push(userCred);
-    } else if (owner) {
+    if (owner) {
+      // Owner sesi (akun pool yg bikin sesi itu) -> turn & history konsisten.
       candidates.push(owner);
+    } else if (userCred) {
+      // Sesi milik akun utama -> pakai akun utama (kredit dia sendiri, bukan pool).
+      candidates.push(userCred);
     } else if (ctx.pinSessions && ctx.pinSessions()) {
       const d = await ctx.dedicatedCred();
       if (d) candidates.push(d);
