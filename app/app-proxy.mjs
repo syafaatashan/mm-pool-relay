@@ -244,6 +244,34 @@ function sendPoolTurn(res, userText, answer) {
   try { res.end(); } catch (e) {}
   return true;
 }
+// Balas turn sebagai SSE frame gaya MiniMax, teks dialirkan per potongan
+// (byte pertama cepat -> Cloudflare tidak 524; jawaban panjang utuh).
+function sendPoolTurnStream(res, userText, gen) {
+  const ms = Date.now();
+  const turnId = crypto.randomUUID();
+  const qk = 'turn:' + turnId;
+  const msgId = 'msg-' + crypto.randomBytes(8).toString('hex');
+  const write = (o) => { try { res.write('data:' + JSON.stringify(o) + '\n\n'); } catch (e) {} };
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-relay-pool-llm': '1' });
+  write({ type: 10 });
+  write({ type: 'query_collapse_view', query_collapse_view: { force_expanded: false, processing_started_at_ms: ms, query_key: qk, current_turn_id: turnId } });
+  write({ type: 2, agent_message: { msg_id: String(ms) + '01', role: 'user', msg_type: 1, msg_content: userText, timestamp: ms, source: 'api' }, source: 'api' });
+  let full = '';
+  let idx = 0;
+  const run = (async () => {
+    try {
+      for await (const chunk of gen) {
+        full += chunk;
+        write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx++, finish: false, finish_reason: null, timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk, content: chunk } });
+      }
+    } catch (e) {}
+    write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx, finish: true, finish_reason: 'stop', timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk } });
+    write({ type: 2, agent_message: { msg_id: msgId, role: 'assistant', msg_type: 1, msg_content: full, timestamp: Date.now(), source: 'api' }, source: 'api' });
+    try { res.end(); } catch (e) {}
+    return full;
+  })();
+  return run;
+}
 function sidFrom(url) {
   const m1 = url.pathname.match(/\/session\/([^/?]+)/);
   const m2 = url.search.match(/[?&]session_id=([^&]+)/) || url.search.match(/[?&]sessionId=([^&]+)/);
@@ -603,6 +631,15 @@ export async function handleAppProxy(req, res, url, ctx) {
           const poolTurn = String(process.env.POOL_RELAY_POOL_TURN || 'always').toLowerCase();
           if (poolTurn === 'always' || rem < 5) {
             const utxt = userContentOf(bodyBuf);
+            if (ctx.poolAnswerStream) {
+              if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' sisa_kredit_utama=' + rem.toFixed(2) + ' (stream)');
+              const gen = ctx.poolAnswerStream(sid, utxt);
+              const done = sendPoolTurnStream(res, utxt, gen);
+              done.then((full) => {
+                if (full && ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', full); }
+              }).catch(() => {});
+              return true;
+            }
             const ans = await ctx.poolAnswer(sid, utxt);
             if (ans && ans.text) {
               if (ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', ans.text); }

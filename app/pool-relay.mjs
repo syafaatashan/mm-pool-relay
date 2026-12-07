@@ -328,6 +328,71 @@ async function mainCreditRemaining() {
   } catch (e) { mainCreditCache = { at: Date.now(), rem: mainCreditCache.rem }; }
   return mainCreditCache.rem;
 }
+// Fallback STREAM: kirim teks LLM sedikit demi sedikit (byte pertama cepat ->
+// Cloudflare tidak 524; jawaban panjang tidak terpotong; app render progresif).
+async function* poolAnswerStream(sid, userText) {
+  const uc = await userCred();
+  const lines = [];
+  try {
+    if (uc) {
+      const r = await cloudCall3(uc.token, 'GET', '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message?client=desktop&limit=20');
+      const msgs = (r.json && (r.json.messages || (r.json.data && r.json.messages))) || [];
+      for (const m of msgs) {
+        const role = m && m.role;
+        if (role !== 'user' && role !== 'assistant') continue;
+        const t = String((m && m.msg_content) || '').trim();
+        if (t && !/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) lines.push(role + ': ' + t);
+      }
+    }
+  } catch (e) {}
+  for (const m of relayStoreGet(sid)) {
+    const t = String(m.content || '').trim();
+    if (t && !/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) lines.push(m.role + ': ' + t);
+  }
+  const ut = String(userText || '').trim();
+  const last = lines.length ? String(lines[lines.length - 1]) : '';
+  if (ut && last !== 'user: ' + ut) lines.push('user: ' + ut);
+  const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna. Beri jawaban lengkap dan konkret.\n\n' + lines.slice(-16).join('\n');
+  const pc = await poolCred({ rotate: true });
+  if (!pc) return;
+  const rec = tokenRaw(pc.email);
+  if (!rec) return;
+  const body = { model: 'MiniMax-M3', max_tokens: 16384, stream: true, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: prompt }] };
+  const raw = JSON.stringify(body);
+  const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
+  u.searchParams.set('client', 'desktop');
+  const h = { Authorization: 'Bearer ' + rec.token, 'content-type': 'application/json', accept: 'text/event-stream' };
+  let r = null;
+  try { r = await fetch(u.toString(), { method: 'POST', headers: h, body: raw, signal: AbortSignal.timeout(240000) }); } catch (e) { log('fallback stream error: ' + String((e && e.message) || e).slice(0, 70)); return; }
+  if (!r.body) return;
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let got = 0;
+  for (;;) {
+    const c = await reader.read();
+    if (c.done) break;
+    buf += dec.decode(c.value, { stream: true });
+    let idx = 0;
+    for (;;) {
+      const nl = buf.indexOf('\n', idx);
+      if (nl === -1) break;
+      const line = buf.slice(idx, nl).trim();
+      idx = nl + 1;
+      if (!line.startsWith('data:')) continue;
+      const rawd = line.slice(5).trim();
+      if (!rawd || rawd === '[DONE]') continue;
+      try {
+        const j = JSON.parse(rawd);
+        const dl = j && j.delta;
+        const tx = (dl && (dl.text || dl.content)) || (j && j.content && j.content.text) || '';
+        if (typeof tx === 'string' && tx) { got += tx.length; yield tx; }
+      } catch (e) {}
+    }
+    buf = buf.slice(idx);
+  }
+  log('fallback stream selesai, ' + got + ' char (akun ' + String(pc.email).slice(0, 4) + '***)');
+}
 async function cloudCall3(token, method, p, body) {
   const u = new URL('https://agent.minimax.io' + p);
   const raw = body === undefined ? '' : JSON.stringify(body);
@@ -1039,6 +1104,7 @@ const APP_CTX = {
   mainOwnsSession: (sid) => mainOwnsSession(sid),
   mainCreditRemaining: () => mainCreditRemaining(),
   poolAnswer: (sid, userText) => poolAnswer(sid, userText),
+  poolAnswerStream: (sid, userText) => poolAnswerStream(sid, userText),
   relayStoreAdd: (sid, role, content) => relayStoreAdd(sid, role, content),
   relayStoreGet: (sid) => relayStoreGet(sid),
   relaySessionIds: () => Object.keys(appSessions),
