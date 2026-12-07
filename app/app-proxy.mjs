@@ -584,22 +584,12 @@ export async function handleAppProxy(req, res, url, ctx) {
     // TAPI hanya untuk flow biasa: untuk agent/project akun identitas harus jadi #1,
     // kalau last-good (akun pool acak) mendahului -> project/agent list dijawab akun yg salah.
     if (isAgentSession) {
-      // BUAT SESI -> AKUN POOL. Sesi cloud milik akun pembuatnya: sesi yang dibuat
-      // pakai bearer akun utama akan membakar kredit akun utama tiap turn.
-      // Agent id di-rewrite ke milik akun pool -> sesi lahir milik pool.
-      // Ambil kandidat pool PERTAMA yang punya agent id valid (token hidup + agent ada).
-      const poolCands = [];
-      if (devCred) poolCands.push(devCred);
-      const pcx = await ctx.pinnedCred(); if (pcx) poolCands.push(pcx);
-      poolCands.push(...(await ctx.candidateCreds(4)));
-      for (const c of poolCands) {
-        const aid = (ctx.agentIdFor ? await ctx.agentIdFor(c.email) : null) || null;
-        if (!aid) continue;
-        poolAcc = c; poolAgentFor = aid; candidates.push(c);
-        if (ctx.log) ctx.log('CREATE-SESSION target=' + acctLabel(c.email) + ' agent=' + aid);
-        break;
-      }
+      // BUAT SESI -> AKUN UTAMA (akun cookies user). Sesi TETAP milik akun ini
+      // supaya history relay == agent.minimax.io. Tagihan credit TIDAK dipindah
+      // dengan memindahkan sesi, tapi lewat jalur api key terpadu (custom provider
+      // /mavis/api/v1/llm) yang memakai kredit kumpulan pool.
       if (userCred) candidates.push(userCred);
+      if (devCred) candidates.push(devCred);
       candidates.push(...(await ctx.candidateCreds(3)));
     } else if (runPath) {
       // Jalur agent-run/chat (di sinilah kredit的消费) -> AKUN POOL.
@@ -661,33 +651,8 @@ export async function handleAppProxy(req, res, url, ctx) {
       // Create session: pakai agent id milik akun kandidat (kalau ada) -> sesi lahir milik akun itu.
       let pPath = urlOut.pathname;
       let pBody = bodyOut;
-      // Create session: agent id di-rewrite ke milik AKUN KANDIDAT ini -> sesi lahir
-      // milik akun itu (bukan akun yang punya agent id kiriman client).
-      if (isSessionCreate && cred.email && ctx.agentIdFor) {
-        const aid = await ctx.agentIdFor(cred.email);
-        if (ctx.log) ctx.log('REWRITE ' + acctLabel(cred.email) + ' agent=' + (aid || 'NONE') + ' path=' + urlOut.pathname);
-        if (aid) {
-          if (isAgentSession) pPath = '/minimax-cloud/api/v1/agent/' + encodeURIComponent(aid) + '/session';
-          if (pBody) {
-            try {
-              const jj = JSON.parse(pBody.toString('utf8'));
-              const isMainAcc = acctLabel(cred.email) === 'main';
-              if (!isMainAcc) {
-                // Sesi milik POOL -> body MINIMAL (name + title). Field lain
-                // (parent_session_id, workspace_dir, session_id, ...) milik akun
-                // lain -> upstream balas 1406010061 session ownership denied.
-                const keep = { name: aid };
-                if (jj && jj.title) keep.title = String(jj.title).slice(0, 120);
-                pBody = Buffer.from(JSON.stringify(keep), 'utf8');
-              } else if (jj && jj.name) {
-                jj.name = aid;
-                pBody = Buffer.from(JSON.stringify(jj), 'utf8');
-              }
-            } catch (e) {}
-          }
-          if (isSessionCreate && ctx.log) ctx.log('CREATE-REQ ' + acctLabel(cred.email) + ' url=' + pPath + ' body=' + String(pBody ? pBody.toString('utf8') : '').slice(0, 200));
-        }
-      }
+      // NOTE: agent id TIDAK lagi di-rewrite -> sesi tetap milik akun utama
+      // (identitas cookies user). Tagihan lewat api key terpadu, bukan pindah sesi.
       // URL untuk upstream: pakai path hasil rewrite (bukan path asli).
       let urlForUp = urlOut;
       if (pPath !== urlOut.pathname) {
