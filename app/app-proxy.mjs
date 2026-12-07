@@ -552,12 +552,17 @@ export async function handleAppProxy(req, res, url, ctx) {
       // BUAT SESI -> AKUN POOL. Sesi cloud milik akun pembuatnya: sesi yang dibuat
       // pakai bearer akun utama akan membakar kredit akun utama tiap turn.
       // Agent id di-rewrite ke milik akun pool -> sesi lahir milik pool.
-      const pa = devCred || (await ctx.pinnedCred()) || ((await ctx.candidateCreds(1))[0]) || null;
-      if (pa) {
-        poolAcc = pa;
-        poolAgentFor = (ctx.agentIdFor ? await ctx.agentIdFor(pa.email) : null) || null;
-        if (ctx.log) ctx.log('CREATE-SESSION target=' + acctLabel(pa.email) + ' agent=' + (poolAgentFor || 'NULL'));
-        candidates.push(pa);
+      // Ambil kandidat pool PERTAMA yang punya agent id valid (token hidup + agent ada).
+      const poolCands = [];
+      if (devCred) poolCands.push(devCred);
+      const pcx = await ctx.pinnedCred(); if (pcx) poolCands.push(pcx);
+      poolCands.push(...(await ctx.candidateCreds(4)));
+      for (const c of poolCands) {
+        const aid = (ctx.agentIdFor ? await ctx.agentIdFor(c.email) : null) || null;
+        if (!aid) continue;
+        poolAcc = c; poolAgentFor = aid; candidates.push(c);
+        if (ctx.log) ctx.log('CREATE-SESSION target=' + acctLabel(c.email) + ' agent=' + aid);
+        break;
       }
       if (userCred) candidates.push(userCred);
       candidates.push(...(await ctx.candidateCreds(3)));
@@ -614,6 +619,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       // milik akun itu (bukan akun yang punya agent id kiriman client).
       if (isSessionCreate && cred.email && ctx.agentIdFor) {
         const aid = await ctx.agentIdFor(cred.email);
+        if (ctx.log) ctx.log('REWRITE ' + acctLabel(cred.email) + ' agent=' + (aid || 'NONE') + ' path=' + urlOut.pathname);
         if (aid) {
           if (isAgentSession) pPath = '/minimax-cloud/api/v1/agent/' + encodeURIComponent(aid) + '/session';
           if (pBody) {
@@ -682,7 +688,11 @@ export async function handleAppProxy(req, res, url, ctx) {
             let bizOk2 = true;
             if ((agentFlow || projectFlow) && !creditErr) {
               try { const j = JSON.parse(txt); if (j && j.base_resp && Number(j.base_resp.status_code || 0) !== 0) bizOk2 = false; } catch (e) {}
-              if (!bizOk2) { lastErr = '200 agent_business_error'; upstream = null; continue; }
+              if (!bizOk2) {
+                lastErr = '200 agent_business_error';
+                if (isSessionCreate && ctx.log) ctx.log('CREATE-FAIL ' + acctLabel(cred.email) + ' path=' + pPath + ' resp=' + String(txt).slice(0, 240));
+                upstream = null; continue;
+              }
             }
             // Cache respons agent yang SUKSES saja (balasan error jangan di-cache).
             if (agentId && agentFlow && bizOk2 && !/\/session$/.test(url.pathname)) AGENT_CACHE.set(agentId, { body: txt, at: Date.now() });
