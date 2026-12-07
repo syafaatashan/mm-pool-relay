@@ -52,7 +52,9 @@ const TREE_PATH = '/minimax-cloud/api/v1/sidebar/session/tree';
 // dilayani relay sendiri + cache, supaya app tidak poll terus & console bersih.
 const APP_SOFT = new Map();
 const APP_SOFT_PATHS = {
-  '/matrix/api/v1/commerce/get_membership_info': { data: { subscription_type: 'free' } }
+  '/matrix/api/v1/commerce/get_membership_info': { data: { subscription_type: 'free' } },
+  // agent/get gagal semua kandidat -> balas objek kosong (200), bukan 502.
+  '/minimax-cloud/api/v1/agent/get': { agent: null, base_resp: { status_code: 0, status_msg: 'ok' } }
 };
 function softOkBody(pathname) {
   const spec = APP_SOFT_PATHS[pathname];
@@ -605,7 +607,14 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
       const pc0 = await ctx.pinnedCred();
       if (pc0) candidates.push(pc0);
+      // agent/get: JANGAN melesat mencoba puluhan akun pool kalau owner-nya
+      // tak dikenal -> origin (0,1 vCPU) kewalahan -> tunnel putus -> 502.
+      if (url.pathname === '/minimax-cloud/api/v1/agent/get') {
+        if (userCred) candidates.push(userCred);
+        candidates.push(...(await ctx.candidateCreds(1)));
+      } else {
       candidates.push(...(await ctx.candidateCreds(4)));
+      }
     } else if (userCred) {
       // Metadata app (tree, projects, membership, config) -> akun utama.
       if (mainOnlyPath) {
