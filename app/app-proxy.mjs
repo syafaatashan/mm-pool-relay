@@ -176,6 +176,21 @@ function agentIdOf(url, bodyBuf) {
 // 1008 = insufficient balance, 50110 = kuota M-Plan habis.
 function isCreditErrorText(txt) {
   if (!txt) return false;
+  // PENTING: hanya status_code di LEVEL ATAS yang dihitung. Kalau pakai regex
+  // bebas, field nested (mis. info kuota di dalam daftar sesi) ikut kena ->
+  // respons yang SEBENARNYA JAGO dianggap 'kredit habis' -> relay rotasi ke
+  // akun pool -> history relay != agent.minimax.io.
+  try {
+    const j = JSON.parse(txt);
+    if (j && typeof j === 'object') {
+      const br = j.base_resp;
+      if (br && (Number(br.status_code) === 1008 || Number(br.status_code) === 50110)) return true;
+      if (Number(j.status_code) === 1008 || Number(j.status_code) === 50110) return true;
+      if (Number(j.code) === 1008 || Number(j.code) === 50110) return true;
+      return false;
+    }
+  } catch (e) {}
+  // Body non-JSON (atau potongan stream): pakai pola teks.
   if (/"status_code"\s*:\s*(1008|50110)/.test(txt)) return true;
   if (/"code"\s*:\s*1008/.test(txt)) return true;
   if (/insufficient[_ ]balance/i.test(txt)) return true;
