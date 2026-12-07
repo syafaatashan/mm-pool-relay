@@ -359,12 +359,21 @@ async function poolAnswer(sid, userText) {
         const role = m && m.role;
         if (role !== 'user' && role !== 'assistant') continue;
         const t = String((m && m.msg_content) || '').trim();
-        if (t) lines.push(role + ': ' + t);
+        if (!t) continue;
+        // Buang balasan error tersimpan (mis. '50110:insufficient balance (1008)')
+        // -> kalau tidak, LLM ikut melanjutkan pola error itu.
+        if (/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) continue;
+        lines.push(role + ': ' + t);
       }
     }
   } catch (e) {}
-  for (const m of relayStoreGet(sid)) lines.push(m.role + ': ' + m.content);
-  lines.push('user: ' + String(userText || ''));
+  for (const m of relayStoreGet(sid)) {
+    const t = String(m.content || '').trim();
+    if (t && !/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) lines.push(m.role + ': ' + t);
+  }
+  const ut = String(userText || '').trim();
+  const lastLine = lines.length ? String(lines[lines.length - 1]) : '';
+  if (ut && lastLine !== 'user: ' + ut) lines.push('user: ' + ut);
   const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna.\n\n' + lines.slice(-16).join('\n');
   const pc = await poolCred({ rotate: true });
   if (!pc) return null;
