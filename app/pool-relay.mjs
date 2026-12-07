@@ -397,6 +397,64 @@ async function topUpMain() {
     return { ok: false, claimed: false, reason: 'claim_result=' + res };
   } catch (e) { return { ok: false, claimed: false, reason: String((e && e.message) || e).slice(0, 80) }; }
 }
+// Header cookie sesi user (dari user-cookies.json; fallback ke token web
+// di browser-account.json yang nilainya sama dengan cookie _token).
+function userCookieHeader() {
+  const parts = [];
+  const arr = Array.isArray(userCookies) ? userCookies : ((userCookies && userCookies.cookies) || []);
+  for (const c of arr) {
+    if (!c || !c.name) continue;
+    const dom = String(c.domain || '');
+    if (dom && dom.indexOf('minimax.io') === -1) continue;
+    parts.push(c.name + '=' + c.value);
+  }
+  if (!parts.some((p) => p.indexOf('_token=') === 0)) {
+    try {
+      const ba = JSON.parse(fs.readFileSync(path.join(DIR, 'browser-account.json'), 'utf8'));
+      if (ba && ba.token && String(ba.token).length > 100) parts.push('_token=' + ba.token);
+    } catch (e) {}
+  }
+  return parts.join('; ');
+}
+// SELF-HEAL: mint token OAuth baru untuk akun utama lewat device-flow approve
+// memakai COOKIE sesi user. Dipakai saat refresh token gagal (rotated oleh
+// proses lain) -> tanpa ini akun utama mati -> history relay jadi kosong.
+async function mintMainToken() {
+  const cookie = userCookieHeader();
+  if (!cookie) return { ok: false, reason: 'cookie_tidak_ada' };
+  const BASE = 'https://account.minimax.io';
+  const CLIENT_ID = 'mcode-public';
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/156.0.0.0 Safari/537.36';
+  const b64 = (b) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const rq = async (url, opts) => {
+    const headers = Object.assign({ 'User-Agent': UA, Accept: 'application/json, text/plain, */*', Cookie: cookie }, (opts && opts.headers) || {});
+    const res = await fetch(url, Object.assign({}, opts || {}, { headers: headers, redirect: 'manual', signal: AbortSignal.timeout(30000) }));
+    const text = await res.text();
+    let json = null; try { json = JSON.parse(text); } catch (e) {}
+    return { status: res.status, json: json, text: text };
+  };
+  try {
+    const verifier = b64(crypto.randomBytes(64));
+    const challenge = b64(crypto.createHash('sha256').update(verifier).digest());
+    const dc = await rq(BASE + '/oauth2/device/code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: CLIENT_ID, scope: 'agent.default', audience: 'agent-backend', code_challenge: challenge, code_challenge_method: 'S256' }).toString() });
+    if (!dc.json || !dc.json.device_code) return { ok: false, reason: 'device_code_gagal' };
+    const uid = crypto.randomUUID();
+    await rq(BASE + '/v1/api/user/device/register?device_platform=web&biz_id=3&app_id=3001&version_code=22201&unix=' + Date.now() + '&timezone_offset=28800&lang=en&sys_language=en&uuid=' + uid + '&device_id=0&os_name=Windows&browser_name=chrome&device_memory=4&cpu_core_num=8&browser_language=en-US&browser_platform=Win32&screen_width=1280&screen_height=720&client=web', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uuid: uid }) });
+    const az = await rq(BASE + '/oauth2/device/authorize?user_code=' + encodeURIComponent(dc.json.user_code) + '&app_id=3001');
+    const groups = (az.json && az.json.groups) || [];
+    if (!groups.length) return { ok: false, reason: 'group_kosong' };
+    const g = groups.find((x) => x.is_default) || groups[0];
+    await rq(BASE + '/oauth2/device/authorize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_code: dc.json.user_code, decision: 'approve', group_id: String(g.group_id || g.id || '') }) });
+    const tk = await rq(BASE + '/oauth2/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: dc.json.device_code, client_id: CLIENT_ID, code_verifier: verifier }).toString() });
+    const at = tk.json && tk.json.access_token;
+    if (!at) return { ok: false, reason: 'token_gagal' };
+    userOAuth = { accessToken: at, refreshToken: (tk.json || {}).refresh_token || '', expiresAtMs: Date.now() + Number((tk.json || {}).expires_in || 43200) * 1000, at: Date.now() };
+    try { fs.writeFileSync(USER_OAUTH_FILE, JSON.stringify(userOAuth, null, 2), 'utf8'); } catch (e) {}
+    lastGoodUser = { email: 'user@main', token: at };
+    log('akun utama token di-mint ulang dari cookie sesi (device approve)');
+    return { ok: true, expiresAtMs: userOAuth.expiresAtMs };
+  } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 90) }; }
+}
 async function userCred() {
   if (!userOAuth || !userOAuth.accessToken) return lastGoodUser;
   const exp = Number(userOAuth.expiresAtMs || 0);
@@ -422,6 +480,11 @@ async function userCred() {
   const c = await userRefreshPromise.catch(() => null);
   userRefreshPromise = null;
   if (c && c.accessToken) { lastGoodUser = { email: 'user@main', token: c.accessToken }; return lastGoodUser; }
+  // Refresh gagal -> mint token baru dari cookie sesi (self-heal).
+  try {
+    const m = await mintMainToken();
+    if (m && m.ok) return lastGoodUser;
+  } catch (e) {}
   return lastGoodUser;
 }
 // Identitas yang ditampilkan UI (dikunci ke akun utama).
@@ -2017,6 +2080,11 @@ async function handle(req, res) {
     }
     checkin.run(opt).catch((e) => log('check-in run error: ' + ((e && e.message) || e)));
     return json(res, 202, { ok: true, started: true, summary: checkin.summary() });
+  }
+  if (p === '/relay/mint-main' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/mint-main'));
+    const r = await mintMainToken();
+    return json(res, r && r.ok ? 200 : 502, { ok: !!(r && r.ok), result: r, main: lastGoodUser ? { email: lastGoodUser.email, expiresAtMs: userOAuth && userOAuth.expiresAtMs } : null });
   }
   if (p === '/relay/checkin/report' && req.method === 'GET') {
     if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/report'));
