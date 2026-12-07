@@ -623,7 +623,7 @@ export async function handleAppProxy(req, res, url, ctx) {
     return res.end(JSON.stringify({ error: { message: 'tidak ada akun pool tersedia' } }));
   }
 
-  let upstream = null, usedCred = candidates[0], lastErr = '';
+  let upstream = null, usedCred = candidates[0], lastErr = '', lastTxt = '';
   let topUpTried = false;
   let creditErrors = 0;
   for (const cred of candidates) {
@@ -717,6 +717,7 @@ export async function handleAppProxy(req, res, url, ctx) {
         } else if (isTextual) {
           try {
             const txt = await upstream.text();
+            lastTxt = txt;
             if (isCreditErrorText(txt)) creditErr = true;
             upstream = new Response(txt, { status: upstream.status, headers: upstream.headers });
             let bizOk2 = true;
