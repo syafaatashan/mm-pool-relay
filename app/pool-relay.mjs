@@ -1157,6 +1157,8 @@ async function fetchUpstreamCached(u, o) {
 // Peta agent id -> akun pool pemilik (persisten, agar sesi tidak berpindah akun).
 const AGENT_OWNER_FILE = path.join(DIR, 'app-agent-owners.json');
 let agentOwners = {};
+// Akun pool stabil yang dipakai untuk daftar agent (id agent harus konsisten).
+let AGENT_ACCT_CRED = null;
 try { agentOwners = JSON.parse(fs.readFileSync(AGENT_OWNER_FILE, 'utf8')) || {}; } catch (e) {}
 function saveAgentOwners() { try { fs.writeFileSync(AGENT_OWNER_FILE, JSON.stringify(agentOwners)); } catch (e) {} }
 // Login ulang (email+password) untuk akun yang tokennya mati & tidak bisa di-refresh.
@@ -1214,24 +1216,31 @@ const APP_CTX = {
   // menolak turn lintas-akun 1406010061 -> billing mengikat pemilik sesi).
   agentListCred: async () => {
     try {
-      const p0 = await poolCred({ rotate: true });
-      if (p0) {
-        const r0 = await cloudGet(p0.token, '/minimax-cloud/api/v1/agent');
-        const a0 = (r0 && r0.json && r0.json.agents) || [];
-        if (a0.length) {
-          for (const a of a0) { const id = String((a && (a.name || a.agent_id || a.id)) || ''); if (id) { agentOwners[id] = p0.email; } }
-          saveAgentOwners();
-          return p0;
-        }
+      // HARUS STABIL: id agent harus milik akun yang sama tiap poll, kalau
+      // berubah session-create jadi 1406010061 -> 502.
+      if (AGENT_ACCT_CRED && AGENT_ACCT_CRED.token && Date.now() - (AGENT_ACCT_CRED.at || 0) < 600000) {
+        return AGENT_ACCT_CRED;
       }
-      const pc = await pinnedCred();
-      if (pc) {
-        const r1 = await cloudGet(pc.token, '/minimax-cloud/api/v1/agent');
+      const record = (agents, email) => {
+        for (const a of agents) { const id = String((a && (a.name || a.agent_id || a.id)) || ''); if (id) { agentOwners[id] = email; } }
+        saveAgentOwners();
+      };
+      const d = await pinnedCred();
+      if (d) {
+        const r0 = await cloudGet(d.token, '/minimax-cloud/api/v1/agent');
+        const a0 = (r0 && r0.json && r0.json.agents) || [];
+        if (a0.length) { record(a0, d.email); AGENT_ACCT_CRED = { email: d.email, token: d.token, at: Date.now() }; return AGENT_ACCT_CRED; }
+      }
+      for (let i = 0; i < 3; i++) {
+        const p0 = await poolCred({ rotate: true });
+        if (!p0) break;
+        const r1 = await cloudGet(p0.token, '/minimax-cloud/api/v1/agent');
         const a1 = (r1 && r1.json && r1.json.agents) || [];
         if (a1.length) {
-          for (const a of a1) { const id = String((a && (a.name || a.agent_id || a.id)) || ''); if (id) { agentOwners[id] = pc.email; } }
-          saveAgentOwners();
-          return pc;
+          record(a1, p0.email);
+          AGENT_ACCT_CRED = { email: p0.email, token: p0.token, at: Date.now() };
+          try { fs.writeFileSync(path.join(DIR, 'app-proxy-account.json'), JSON.stringify({ email: p0.email }, null, 2), 'utf8'); } catch (e) {}
+          return AGENT_ACCT_CRED;
         }
       }
     } catch (e) {}
