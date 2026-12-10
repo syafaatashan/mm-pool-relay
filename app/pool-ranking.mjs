@@ -63,7 +63,10 @@ export function createRankingService(opts = {}) {
     : () => (opts.accountsFile || process.env.MM_ROTATE_ACCOUNTS || '');
   const concurrency = Math.max(1, Number(opts.concurrency || 8));
   const minCredit = Number(opts.minCredit || 20);
-  const loginBudget = Math.max(0, Number(opts.loginBudget || 30));
+  // Budget login per siklus: batas berapa akun tanpa token yang dicoba
+  // login ulang (device-flow). Weirsen error: dibatasi supaya server login
+  // tidak dibanjiri.Naik = cakupan token pool tumbuh lebih cepat.
+  const loginBudget = Math.max(0, Number(opts.loginBudget || 60));
 
   const state = {
     running: false,
@@ -134,8 +137,14 @@ export function createRankingService(opts = {}) {
         return Object.assign({}, state);
       }
       const tokens = poolMod.readPoolTokens(dir) || {};
+      // Akun OWNER bukan anggota pool: tidak dipindai, tidak masuk ranking,
+      // tidak masuk total kredit pool. (Owner juga dikecualikan sebagai payer.)
+      const ownerEmail = String(process.env.POOL_RELAY_OWNER_EMAIL || '').toLowerCase();
+      const poolAccounts = ownerEmail
+        ? accounts.filter((a) => String(a.email || '').toLowerCase() !== ownerEmail)
+        : accounts;
       const limit = Number(o.limit || 0);
-      const targets = limit > 0 ? accounts.slice(0, limit) : accounts;
+      const targets = limit > 0 ? poolAccounts.slice(0, limit) : poolAccounts;
       const budget = { left: loginBudget };
       const results = [];
       let failed = 0, skipped = 0;

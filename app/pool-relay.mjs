@@ -251,6 +251,65 @@ function pinnedAppEmail() {
   try { return JSON.parse(fs.readFileSync(path.join(DIR, 'app-proxy-account.json'), 'utf8')).email || null; }
   catch (e) { return null; }
 }
+// ---------- LOGIN OWNER: DEVICE-FLOW (persetujuan di browser) ----------
+// Owner membuka verification URI di browser, login sebagai akun owner relay,
+// lalu menyetujui di halaman resmi MiniMax. Password owner TIDAK PERNAH
+// menyentuh relay, tidak masuk log, tidak masuk repo.
+const ownerB64u = (b) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+let ownerDeviceFlow = null;
+async function ownerDeviceStart() {
+  const verifier = ownerB64u(crypto.randomBytes(64));
+  const challenge = ownerB64u(crypto.createHash('sha256').update(verifier).digest());
+  let r = null;
+  try {
+    r = await fetch('https://account.minimax.io/oauth2/device/code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'user-agent': 'MiniMax Code/3.1.77' },
+      body: new URLSearchParams({ client_id: 'mcode-public', scope: 'agent.default', audience: 'agent-backend', code_challenge: challenge, code_challenge_method: 'S256' }).toString(),
+      signal: AbortSignal.timeout(25000)
+    });
+  } catch (e) { return { ok: false, error: 'device code gagal: ' + String((e && e.message) || e).slice(0, 60) }; }
+  const j = await r.json().catch(() => null);
+  if (!j || !j.device_code) return { ok: false, error: 'device_code gagal: HTTP ' + r.status };
+  ownerDeviceFlow = { deviceCode: j.device_code, userCode: j.user_code, verifier: verifier, at: Date.now() };
+  return {
+    ok: true,
+    userCode: j.user_code,
+    verificationUri: j.verification_uri || 'https://account.minimax.io/oauth-authorize',
+    verificationUriComplete: j.verification_uri_complete || ('https://account.minimax.io/oauth-authorize?user_code=' + encodeURIComponent(j.user_code)),
+    expiresIn: Number(j.expires_in || 300),
+    hint: 'Buka verificationUriComplete di browser, login sebagai akun owner relay, lalu setujui. Setelah itu panggil POST /owner/device/poll.'
+  };
+}
+async function ownerDevicePoll() {
+  if (!ownerDeviceFlow) return { ok: false, error: 'belum ada device flow aktif' };
+  let r = null;
+  try {
+    r = await fetch('https://account.minimax.io/oauth2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'user-agent': 'MiniMax Code/3.1.77' },
+      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: ownerDeviceFlow.deviceCode, client_id: 'mcode-public', code_verifier: ownerDeviceFlow.verifier }).toString(),
+      signal: AbortSignal.timeout(25000)
+    });
+  } catch (e) { return { ok: false, pending: true, error: 'poll gagal: ' + String((e && e.message) || e).slice(0, 60) }; }
+  const j = await r.json().catch(() => null);
+  if (!j || !j.access_token) {
+    return { ok: false, pending: true, error: String((j && (j.error_description || j.error)) || ('HTTP ' + r.status)).slice(0, 120) };
+  }
+  const rec = {
+    email: OWNER_EMAIL,
+    accessToken: j.access_token,
+    refreshToken: j.refresh_token || '',
+    expiresAtMs: Date.now() + Number(j.expires_in || 43200) * 1000,
+    at: Date.now()
+  };
+  try { fs.writeFileSync(OWNER_CRED_FILE, JSON.stringify(rec, null, 2), 'utf8'); } catch (e) {}
+  ownerCredFile = rec;
+  appCredCache = null;
+  ownerDeviceFlow = null;
+  log('kredensial owner dipasang lewat device-flow (akun ' + mask(rec.email) + ')');
+  return { ok: true, ownerEmail: mask(rec.email), ownerPinned: true, expiresAtMs: rec.expiresAtMs, hasRefresh: !!rec.refreshToken };
+}
 // ---------- AKUN OWNER (dipin) ----------
 // Owner = akun login (identitas UI + pemilik sesi cloud). TIDAK pernah dirotasi
 // dan TIDAK pernah jadi payer. Sumber utama: owner-cred.json (runtimeFile).
@@ -261,6 +320,42 @@ try { ownerCredFile = JSON.parse(fs.readFileSync(OWNER_CRED_FILE, 'utf8')); } ca
 let ownerRefreshPromise = null;
 function ownerEmailOf() {
   return String((ownerCredFile && ownerCredFile.email) || OWNER_EMAIL);
+}
+// ---------- KREDENSIAL AKUN OWNER (akun utama relay) ----------
+// Akun OWNER = akun LOGIN relay. Dipakai untuk:
+//   - identitas UI, - kepemilikan sesi cloud utama, - sesi utama relay.
+// TIDAK PERNAH jadi payer: rotasi LLM selalu lewat poolMod.poolCredential()
+// dengan exclude OWNER_EMAIL, dan poolUpstream() punya pengaman tambahan.
+// Kredensial disimpan di STATE VOLUME (/app/state/owner-cred.json).
+// Refresh token MiniMax itu SINGLE-USE -> hasil refresh ditulis balik ke file.
+async function ownerAccountCred() {
+  if (!ownerCredFile || !ownerCredFile.accessToken) return null;
+  const exp = Number(ownerCredFile.expiresAtMs || 0);
+  const oe = ownerEmailOf();
+  if (!exp || exp - 120000 > Date.now()) return { email: oe, token: ownerCredFile.accessToken };
+  // Kedaluwarsa -> refresh sekali (shared promise, tidak ada refresh paralel).
+  if (ownerRefreshPromise) {
+    const c0 = await ownerRefreshPromise.catch(() => null);
+    return c0 && c0.accessToken ? { email: oe, token: c0.accessToken } : null;
+  }
+  ownerRefreshPromise = (async () => {
+    try {
+      if (!ownerCredFile.refreshToken) {
+        log('kredensial owner kedaluwarsa dan tidak punya refresh token -> perlu login ulang owner (POST /owner/device/start)');
+        return null;
+      }
+      const om = await import('./lib/oauth.mjs');
+      const c = await om.refreshAccessToken(ownerCredFile.refreshToken);
+      ownerCredFile = { email: oe, accessToken: c.accessToken, refreshToken: c.refreshToken || ownerCredFile.refreshToken, expiresAtMs: c.expiresAtMs, at: Date.now() };
+      try { fs.writeFileSync(OWNER_CRED_FILE, JSON.stringify(ownerCredFile, null, 2), 'utf8'); } catch (e) {}
+      appCredCache = null;
+      log('token owner di-refresh (tulis balik ke state volume)');
+      return ownerCredFile;
+    } catch (e) { log('token owner gagal di-refresh: ' + String((e && e.message) || e).slice(0, 60)); return null; }
+  })();
+  const c = await ownerRefreshPromise.catch(() => null);
+  ownerRefreshPromise = null;
+  return c && c.accessToken ? { email: oe, token: c.accessToken } : null;
 }
 // Migrasi 1x: peta owner lama menunjuk akun pool -> dibuang, supaya
 // mainOwnsSession() menentukan ulang dari fakta upstream (owner tetap).
@@ -608,6 +703,11 @@ async function pinnedCred() {
   let email = null;
   try { email = JSON.parse(fs.readFileSync(f, 'utf8')).email; } catch (e) {}
   if (!email) return null;
+  // Kalau yang dipin adalah akun OWNER -> pakai kredensial owner (bukan token pool).
+  if (String(email).toLowerCase() === OWNER_EMAIL) {
+    const oc = await ownerAccountCred();
+    return oc ? { email: oc.email, token: oc.token } : null;
+  }
   const rec = poolTokens()[email];
   if (rec && rec.accessToken && (!rec.expiresAtMs || rec.expiresAtMs - 60000 > Date.now())) {
     return { email, token: rec.accessToken };
@@ -625,11 +725,17 @@ async function pinnedCred() {
   return null;
 }
 async function appCred() {
-  if (appCredCache && appCredCache.token) return appCredCache;
+  // Cache punya TTL supaya token owner yang di-refresh tidak basi.
+  if (appCredCache && appCredCache.token && Date.now() - Number(appCredCache.checkedAt || 0) < 60000) return appCredCache;
+  // (1) AKUN OWNER = akun utama relay (direktif owner 2026-12-10).
+  const oc = await ownerAccountCred();
+  if (oc) { appCredCache = { email: oc.email, token: oc.token, checkedAt: Date.now(), source: 'owner' }; return appCredCache; }
+  // (2) Akun pool yang di-pin (app-proxy-account.json) - hanya bila owner belum terpasang.
   const c = await pinnedCred();
-  if (c) { appCredCache = { email: c.email, token: c.token, checkedAt: Date.now() }; return appCredCache; }
+  if (c) { appCredCache = { email: c.email, token: c.token, checkedAt: Date.now(), source: 'pinned-pool' }; return appCredCache; }
+  // (3) Fallback terakhir: akun pool (identitas UI tetap dikunci).
   const p = await poolCred({ rotate: false });
-  appCredCache = { email: p.email, token: p.token, checkedAt: Date.now() };
+  appCredCache = { email: p.email, token: p.token, checkedAt: Date.now(), source: 'pool' };
   // JANGAN tulis app-proxy-account.json dengan akun acak: agent id & riwayat sesi
   // terikat ke akun identitas UI -> memindahkannya = sesi jadi milik akun lain.
   return appCredCache;
@@ -729,35 +835,14 @@ async function mintMainToken() {
   } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 90) }; }
 }
 async function userCred() {
-  // (1) KREDENSIAL OWNER yang dipin (owner-cred.json) = akun login.
+  // (1) KREDENSIAL OWNER yang dipin (owner-cred.json) = akun login relay.
   //     Dipakai untuk identitas + kepemilikan sesi cloud. TIDAK pernah dirotasi.
-  if (ownerCredFile && ownerCredFile.accessToken) {
-    const exp = Number(ownerCredFile.expiresAtMs || 0);
-    const oe = ownerEmailOf();
-    if (!exp || exp - 120000 > Date.now()) {
-      lastGoodUser = { email: oe, token: ownerCredFile.accessToken };
-      return lastGoodUser;
-    }
-    if (ownerRefreshPromise) {
-      const c0 = await ownerRefreshPromise.catch(() => null);
-      if (c0 && c0.accessToken) return { email: oe, token: c0.accessToken };
-      return lastGoodUser;
-    }
-    ownerRefreshPromise = (async () => {
-      try {
-        const om = await import('./lib/oauth.mjs');
-        const c = await om.refreshAccessToken(ownerCredFile.refreshToken || '');
-        ownerCredFile = { email: oe, accessToken: c.accessToken, refreshToken: c.refreshToken || ownerCredFile.refreshToken, expiresAtMs: c.expiresAtMs, at: Date.now() };
-        try { fs.writeFileSync(OWNER_CRED_FILE, JSON.stringify(ownerCredFile, null, 2), 'utf8'); } catch (e) {}
-        log('token owner di-refresh');
-        return ownerCredFile;
-      } catch (e) { log('token owner gagal di-refresh: ' + String((e && e.message) || e).slice(0, 60)); return null; }
-    })();
-    const c = await ownerRefreshPromise.catch(() => null);
-    ownerRefreshPromise = null;
-    if (c && c.accessToken) { lastGoodUser = { email: oe, token: c.accessToken }; return lastGoodUser; }
-    // refresh gagal -> lanjut ke user-oauth.json / mint dari cookie sesi
+  const oc = await ownerAccountCred();
+  if (oc) {
+    lastGoodUser = { email: oc.email, token: oc.token };
+    return lastGoodUser;
   }
+  // refresh gagal / tidak ada -> lanjut ke user-oauth.json / mint dari cookie sesi
   if (!userOAuth || !userOAuth.accessToken) return lastGoodUser;
   const exp = Number(userOAuth.expiresAtMs || 0);
   if (!exp || exp - 120000 > Date.now()) {
@@ -794,8 +879,10 @@ const APP_IDENT_FILE = path.join(DIR, 'app-identity.json');
 let appIdentity = null;
 try { appIdentity = JSON.parse(fs.readFileSync(APP_IDENT_FILE, 'utf8')); } catch (e) {}
 async function appIdentityInfo() {
-  if (appIdentity && appIdentity.name) return appIdentity;
-  const c = await pinnedCred();
+  const oc = await ownerAccountCred();
+  // Kredensial owner terpasang -> identitas UI HARUS milik akun owner.
+  if (!oc && appIdentity && appIdentity.name) return appIdentity;
+  const c = oc || await pinnedCred();
   if (!c) return { name: 'MiniMax504995', userID: '', realUserID: '', avatar: '' };
   try {
     const r = await fetch('https://agent.minimax.io/v1/api/user/info?client=web&device_platform=web&biz_id=3&app_id=3001&version_code=22201', { headers: { Authorization: 'Bearer ' + c.token, accept: 'application/json' } });
@@ -835,7 +922,9 @@ async function candidateCreds(n) {
 }
 async function mergeCreds(n) {
   const out = [];
-  const pc = await pinnedCred(); if (pc) out.push(pc);
+  const pc = await pinnedCred();
+  // Akun OWNER tidak boleh jadi payer (rotasi LLM).
+  if (pc && String(pc.email || '').toLowerCase() !== OWNER_EMAIL) out.push(pc);
   out.push(...(await candidateCreds(n)));
   return out;
 }
@@ -1075,7 +1164,8 @@ async function allTreeCreds() {
     }
   } catch (e) {}
   const pc = await pinnedCred();
-  if (pc) list.unshift(pc);
+  // Akun OWNER tidak boleh jadi payer (rotasi LLM).
+  if (pc && String(pc.email || '').toLowerCase() !== OWNER_EMAIL) list.unshift(pc);
   return list;
 }
 async function mergeTree() {
@@ -1801,6 +1891,12 @@ async function poolUpstream(path, upstreamBody) {
     try { pool = await poolCred(); }
     catch (e) { return { status: 502, res: null, text: JSON.stringify({ error: { message: 'tidak ada akun pool dengan kredit cukup' } }), account: null }; }
     if (!pool) return { status: 502, res: null, text: JSON.stringify({ error: { message: 'tidak ada akun pool dengan kredit cukup' } }), account: null };
+    // PENGAMAN: akun OWNER tidak boleh pernah jadi payer request LLM.
+    if (String(pool.email || '').toLowerCase() === OWNER_EMAIL) {
+      markBadAccount(pool.email);
+      log('payer owner ditolak (owner bukan payer) -> lanjut akun pool berikutnya');
+      continue;
+    }
     const headers = Object.assign({
       Authorization: 'Bearer ' + pool.token, 'content-type': 'application/json',
       accept: upstreamBody.stream ? 'text/event-stream' : 'application/json',
@@ -2218,7 +2314,7 @@ async function handle(req, res) {
       poolTotalCredit: ps.poolTotalCredit,
       poolRankingAt: ps.poolRankingAt,
       poolRankingScanned: ps.poolRankingScanned,
-      ownerEmail: ownerEmailOf(), ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
+      ownerEmail: mask(ownerEmailOf()), ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
       ownerInPool: rank.some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
       poolTurnMode: String(process.env.POOL_RELAY_POOL_TURN || 'always'),
     });
@@ -2253,7 +2349,9 @@ async function handle(req, res) {
       lane: 'pool',
       uiIdentity: ident.name || 'MiniMax504995',
       uiIdentityLocked: true,
-      appAccount: a ? String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1] : null,
+      appAccount: a ? (String(a.email).toLowerCase() === OWNER_EMAIL
+        ? mask(a.email)
+        : String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1]) : null,
       appRemainingCredit: left,
       switchWhenBelow: APP_MIN_CREDIT,
       poolAccounts: ps.poolAccounts,
@@ -2270,6 +2368,61 @@ async function handle(req, res) {
       appSessionsMapped: Object.keys(appSessions).length,
       mergeAccounts: Number(process.env.POOL_RELAY_MERGE_ACCOUNTS || 6),
     });
+  }
+
+  // ---- AKUN OWNER (akun login relay) ----
+  // GET  /owner/status         -> status ter-mask (tanpa token)
+  // POST /owner/credential     -> pasang kredensial owner (token pair) ke state volume
+  // POST /owner/device/start   -> mulai device-flow (owner setujui di browser)
+  // POST /owner/device/poll    -> tukar device_code -> token pair + pasang
+  if (p === '/owner/status' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/status'));
+    const oc = await ownerAccountCred();
+    const rank = poolRank() || [];
+    const ac = await appCred();
+    return json(res, 200, {
+      ok: true,
+      ownerEmail: mask(ownerEmailOf()),
+      ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
+      ownerTokenValid: !!oc,
+      ownerExpiresAtMs: Number((ownerCredFile && ownerCredFile.expiresAtMs) || 0),
+      ownerHasRefresh: !!(ownerCredFile && ownerCredFile.refreshToken),
+      ownerInPool: rank.some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
+      ownerExcludedFromPayer: true,
+      mainAccount: ac ? mask(ac.email) : null,
+      mainAccountSource: (appCredCache && appCredCache.source) || null
+    });
+  }
+  if (p === '/owner/credential' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/credential'));
+    const rawb = await bodyOf(req);
+    let b = null; try { b = JSON.parse(rawb || '{}'); } catch (e) {}
+    const em = String((b && b.email) || '').trim().toLowerCase();
+    const at = String((b && b.accessToken) || '').trim();
+    if (!at) return json(res, 400, errBody(p, 'invalid_request_error', 'accessToken wajib'));
+    if (em && em !== OWNER_EMAIL) return json(res, 400, errBody(p, 'invalid_request_error', 'email harus akun owner relay'));
+    const rec = {
+      email: em || OWNER_EMAIL,
+      accessToken: at,
+      refreshToken: String((b && b.refreshToken) || ''),
+      expiresAtMs: Number((b && b.expiresAtMs) || 0),
+      at: Date.now()
+    };
+    try { fs.writeFileSync(OWNER_CRED_FILE, JSON.stringify(rec, null, 2), 'utf8'); } catch (e) {}
+    ownerCredFile = rec;
+    appCredCache = null;
+    log('kredensial owner dipasang (akun ' + mask(rec.email) + ')');
+    return json(res, 200, { ok: true, ownerEmail: mask(rec.email), ownerPinned: true, expiresAtMs: rec.expiresAtMs, hasRefresh: !!rec.refreshToken });
+  }
+  if (p === '/owner/device/start' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/start'));
+    const r = await ownerDeviceStart();
+    return json(res, r.ok ? 200 : 502, r);
+  }
+  if (p === '/owner/device/poll' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/poll'));
+    const r = await ownerDevicePoll();
+    return json(res, r.ok ? 200 : 202, r);
   }
 
   // ---- monitoring ranking pool ----
@@ -2294,9 +2447,8 @@ async function handle(req, res) {
   // Bukti kebocoran (live, 2026-12-10): tanpa key /v1/models & /models balas 200
   // berisi daftar model, padahal /v1/messages & /v1/chat/completions sudah 401.
   if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk daftar model'));
     if (!hasKey(req, url)) {
-      return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
+      return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk daftar model'));
     }
     const now = Math.floor(Date.now() / 1000);
     return json(res, 200, { object: 'list', data: MODEL_LIST.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })) });

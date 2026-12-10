@@ -23,7 +23,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 const STATIC = new Set(['accounts.env', 'api-key.txt', 'tunnel-credentials.json', 'app-rotation-set.json']);
-const VOLATILE = new Set(['pool-tokens.json', 'credit-ranking.json', 'exhausted-accounts.json', 'm4-accounts.json']);
+const VOLATILE = new Set(['pool-tokens.json', 'credit-ranking.json', 'exhausted-accounts.json', 'm4-accounts.json', 'owner-cred.json', 'user-oauth.json']);
 const MERGE_MAPS = new Set(['pool-tokens.json', 'exhausted-accounts.json']);
 
 const srcDir = process.argv[2] || '/etc/mm';
@@ -100,7 +100,9 @@ for (const name of names) {
       ok++;
       continue;
     }
-    // credit-ranking.json / m4-accounts.json: yang lebih baru menang
+    // credit-ranking.json / m4-accounts.json / owner-cred.json: yang lebih BARU menang.
+    // owner-cred.json di-refresh runtime oleh relay (refresh token single-use) ->
+    // versi live yang lebih baru harus dipertahankan, bukan ditimpa runtimeFile lama.
     const live = readJson(dst);
     let seedJ = null;
     try { seedJ = JSON.parse(buf.toString('utf8')); } catch (e) {}
