@@ -931,7 +931,7 @@ async function mergeCreds(n) {
 async function ownerCred(sid) {
   const email = appSessions[sid] || sessionOwners[sid];
   if (!email) return null;
-  const raw = tokenRaw(email);
+  const raw = await sessionCredFor(email);
   if (raw) return raw;
   return null;
 }
@@ -966,6 +966,20 @@ function tokenRaw(email) {
     const ex = (extra || {})[email];
     if (ex && ex.accessToken) return { email: email, token: ex.accessToken, webToken: !!ex.webToken };
   } catch (e) {}
+  return null;
+}
+// Token untuk PEMILIK sesi cloud. Kalau pemiliknya akun OWNER -> pakai
+// kredensial owner (owner tidak ada di pool-tokens.json, dan owner bukan payer).
+async function sessionCredFor(email) {
+  if (!email) return null;
+  if (String(email).toLowerCase() === OWNER_EMAIL) {
+    const oc = await ownerAccountCred();
+    return oc ? { email: oc.email, token: oc.token } : null;
+  }
+  const raw = tokenRaw(email);
+  if (raw) return raw;
+  const rec = (poolTokens() || {})[email];
+  if (rec && rec.accessToken) return { email: email, token: rec.accessToken };
   return null;
 }
 function tokenOf(email) {
@@ -2847,19 +2861,25 @@ async function handle(req, res) {
 
   // ---- AGENT CLOUD (Mavis) ----
   if (p === '/api/agent/agent' && req.method === 'GET') {
-    let pool = await poolCred();
-    let r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
+    // Direktif owner 2026-12-10: sesi utama relay milik akun OWNER.
+    // Daftar agent WAJIB diambil dari akun yang sama dengan pembuat sesi,
+    // kalau tidak -> "session ownership denied".
+    let acct = null;
+    const oc = await ownerAccountCred();
+    if (oc) acct = { email: oc.email, token: oc.token, source: 'owner' };
+    if (!acct) { const pool = await poolCred(); acct = { email: pool.email, token: pool.token, source: 'pool' }; }
+    let r = await cloudGet(acct.token, '/minimax-cloud/api/v1/agent');
     let agents = (r.json && r.json.agents) || [];
-    // Sebagian akun pool belum punya agent (atau tokennya mati) -> pakai akun utama.
+    // Akun owner belum punya agent (atau tokennya mati) -> fallback ke akun pool.
     if (!agents.length) {
       const pc = await pinnedCred();
       if (pc) {
         const r2 = await cloudGet(pc.token, '/minimax-cloud/api/v1/agent');
         const a2 = (r2.json && r2.json.agents) || [];
-        if (a2.length) { pool = pc; agents = a2; }
+        if (a2.length) { acct = { email: pc.email, token: pc.token, source: 'pinned-pool' }; agents = a2; }
       }
     }
-    return json(res, 200, { account: mask(pool.email), agents: agents.map((a) => ({ name: a.name, display_name: a.display_name, description: a.description, avatar: a.avatar })) });
+    return json(res, 200, { account: mask(acct.email), account_source: acct.source, agents: agents.map((a) => ({ name: a.name, display_name: a.display_name, description: a.description, avatar: a.avatar })) });
   }
 
   if (p === '/api/agent/session' && req.method === 'POST') {
@@ -2870,30 +2890,37 @@ async function handle(req, res) {
     // Coba beberapa akun sampai ada yang bisa membuat sesi cloud.
     const tries = Number(process.env.POOL_RELAY_AGENT_TRY || 4);
     let lastErr = '';
+    // Kandidat akun: akun OWNER dulu (sesi utama relay milik owner), lalu pool.
+    const cands = [];
+    const oc = await ownerAccountCred();
+    if (oc) cands.push({ email: oc.email, token: oc.token, source: 'owner' });
     for (let i = 0; i < tries; i++) {
-      const pool = await poolCred();
+      try { const pl = await poolCred(); cands.push({ email: pl.email, token: pl.token, source: 'pool' }); }
+      catch (e) { break; }
+    }
+    for (const acct of cands) {
       let name = agentName;
       if (!name) {
-        const r = await cloudGet(pool.token, '/minimax-cloud/api/v1/agent');
+        const r = await cloudGet(acct.token, '/minimax-cloud/api/v1/agent');
         const agents = (r.json && r.json.agents) || [];
         if (!agents.length) {
-          lastErr = 'akun ' + mask(pool.email) + ' tidak punya agent (HTTP ' + r.status + ')';
+          lastErr = 'akun ' + mask(acct.email) + ' tidak punya agent (HTTP ' + r.status + ')';
           log('WARN buat sesi: ' + lastErr + ' -> ganti akun');
           continue;
         }
         name = agents[0].name;
       }
-      const r = await cloudPostJson(pool.token, '/minimax-cloud/api/v1/agent/' + encodeURIComponent(name) + '/session' + AGENT_QUERY, { title: body.title || ('relay-' + Date.now()) });
+      const r = await cloudPostJson(acct.token, '/minimax-cloud/api/v1/agent/' + encodeURIComponent(name) + '/session' + AGENT_QUERY, { title: body.title || ('relay-' + Date.now()) });
       const sid = (r.json && r.json.session_id) || '';
       if (sid) {
         const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
         st.sessions = st.sessions || {};
-        st.sessions[sid] = pool.email;
+        st.sessions[sid] = acct.email;
         fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
-        return json(res, 200, { session_id: sid, agent_name: name, account: mask(pool.email) });
+        return json(res, 200, { session_id: sid, agent_name: name, account: mask(acct.email), account_source: acct.source });
       }
       lastErr = 'HTTP ' + r.status + ' ' + String(r.text || '').slice(0, 120);
-      log('WARN buat sesi gagal di akun ' + mask(pool.email) + ': ' + lastErr + ' -> ganti akun');
+      log('WARN buat sesi gagal di akun ' + mask(acct.email) + ': ' + lastErr + ' -> ganti akun');
     }
     return json(res, 502, { error: { message: 'gagal buat sesi cloud: ' + (lastErr || 'tidak ada akun pool dengan agent') } });
   }
@@ -2911,9 +2938,8 @@ async function handle(req, res) {
     } catch (e) {}
     let token = null;
     if (owner) {
-      const toks = poolTokens();
-      const rec = toks[owner];
-      if (rec && rec.accessToken) token = rec.accessToken;
+      const sc = await sessionCredFor(owner);
+      if (sc && sc.token) token = sc.token;
     }
     if (!token) {
       const pool = await poolCred();
@@ -2996,7 +3022,7 @@ async function handle(req, res) {
     try {
       const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
       const owner = (st.sessions || {})[sid];
-      if (owner) { const rec = poolTokens()[owner]; if (rec) token = rec.accessToken; }
+      if (owner) { const sc = await sessionCredFor(owner); if (sc && sc.token) token = sc.token; }
     } catch (e) {}
     if (!token) token = (await poolCred()).token;
     const r = await cloudGet(token, '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message?limit=50&client=desktop');
