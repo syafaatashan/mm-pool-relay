@@ -46,6 +46,9 @@ const MIN_CREDIT = Number(process.env.MM_CLOUD_MIN_CREDIT || 20);
 const VERIFY_TTL_MS = Number(process.env.MM_CLOUD_VERIFY_TTL_MS || 60000);
 // Sentinel: sesi ini milik akun APLIKASI (bukan pool) -> pakai bearer app.
 const APP_OWNER = '__app__';
+// Akun OWNER (akun login) = identitas UI + pemilik sesi cloud.
+// Tidak boleh dipilih sebagai payer (rotasi pool).
+const OWNER_EMAIL = String(process.env.MM_CLOUD_OWNER_EMAIL || process.env.POOL_RELAY_OWNER_EMAIL || 'kiflyr@gmail.com').toLowerCase();
 
 function log(m) {
   const line = new Date().toISOString() + ' [cloud-pool] ' + m;
@@ -240,6 +243,7 @@ async function pickPoolAccount(s) {
   const byEmail = new Map(accounts.map((a) => [a.email, a]));
   const pool = rank.length ? rank.map((r) => r.email) : accounts.map((a) => a.email);
   for (const email of pool) {
+    if (String(email || '').toLowerCase() === OWNER_EMAIL) continue;
     if (s.exhausted[email]) continue;
     const acc = byEmail.get(email);
     if (!acc) continue;
@@ -258,7 +262,7 @@ async function pickPoolAccount(s) {
 }
 
 async function activeAccount(s) {
-  if (s.active && s.active.email && !s.exhausted[s.active.email]) {
+  if (s.active && s.active.email && String(s.active.email).toLowerCase() !== OWNER_EMAIL && !s.exhausted[s.active.email]) {
     const acc = readAccounts().find((a) => a.email === s.active.email);
     const token = await poolTokenFor(s.active.email, (acc || {}).password);
     if (token) return { email: s.active.email, token };
@@ -372,12 +376,12 @@ async function resolveCloudAuth(urlObj, setupOptions, requestHeaders) {
     }
     return { accessToken: token, email: owner, sid };
   }
-  // Request lain (buat sesi, daftar agent, dsb) -> akun pool aktif.
-  const active = await activeAccount(s);
-  if (!active) return null;
-  s.pendingOwner = active.email;
+  // Request lain (buat sesi, daftar agent, dsb) -> JANGAN pakai akun pool aktif.
+  // Sesi & identitas milik AKUN OWNER: return null -> bearer pemanggil
+  // diteruskan apa adanya, dan pendingOwner = APP_OWNER.
+  s.pendingOwner = APP_OWNER;
   saveState(s);
-  return { accessToken: active.token, email: active.email, sid: '' };
+  return null;
 }
 
 module.exports = { resolveCloudAuth, activeAccount, cloudCall, creditErrorOf, creditOf, pickPoolAccount, poolTokenFor, state, saveState, isBusy, isCloudApiPath, sessionIdOf, ownsSession, CLOUD_ORIGIN };

@@ -248,6 +248,44 @@ function pinnedAppEmail() {
   try { return JSON.parse(fs.readFileSync(path.join(DIR, 'app-proxy-account.json'), 'utf8')).email || null; }
   catch (e) { return null; }
 }
+// ---------- AKUN OWNER (dipin) ----------
+// Owner = akun login (identitas UI + pemilik sesi cloud). TIDAK pernah dirotasi
+// dan TIDAK pernah jadi payer. Sumber utama: owner-cred.json (runtimeFile).
+const OWNER_EMAIL = String(process.env.POOL_RELAY_OWNER_EMAIL || 'kiflyr@gmail.com').toLowerCase();
+const OWNER_CRED_FILE = path.join(DIR, 'owner-cred.json');
+let ownerCredFile = null;
+try { ownerCredFile = JSON.parse(fs.readFileSync(OWNER_CRED_FILE, 'utf8')); } catch (e) {}
+let ownerRefreshPromise = null;
+function ownerEmailOf() {
+  return String((ownerCredFile && ownerCredFile.email) || OWNER_EMAIL);
+}
+// Migrasi 1x: peta owner lama menunjuk akun pool -> dibuang, supaya
+// mainOwnsSession() menentukan ulang dari fakta upstream (owner tetap).
+function migrateOwnerMaps() {
+  try {
+    const pf = path.join(DIR, 'app-session-owners.json');
+    const pj = JSON.parse(fs.readFileSync(pf, 'utf8')) || {};
+    let n = 0;
+    for (const k of Object.keys(pj)) {
+      const v = String(pj[k] || '');
+      if (v && v !== OWNER_EMAIL && v !== '__app__') { delete pj[k]; n++; }
+    }
+    if (n) { fs.writeFileSync(pf, JSON.stringify(pj, null, 2), 'utf8'); log('migrasi peta owner: ' + n + ' entri pool dibuang'); }
+  } catch (e) {}
+  try {
+    const cf = path.join(DIR, 'cloud-pool-state.json');
+    const cj = JSON.parse(fs.readFileSync(cf, 'utf8')) || {};
+    let m = 0;
+    if (cj.sessions) {
+      for (const k of Object.keys(cj.sessions)) {
+        const v = String(cj.sessions[k] || '');
+        if (v && v !== OWNER_EMAIL && v !== '__app__') { delete cj.sessions[k]; m++; }
+      }
+    }
+    if (m) { fs.writeFileSync(cf, JSON.stringify(cj, null, 2), 'utf8'); log('migrasi peta sesi cloud: ' + m + ' entri pool dibuang'); }
+  } catch (e) {}
+}
+migrateOwnerMaps();
 const MIN_CREDIT = Number(process.env.POOL_RELAY_MIN_CREDIT || 20);
 let prefetched = null;        // kredensial akun berikutnya (sudah di-token-kan)
 let prefetchBusy = false;
@@ -255,6 +293,7 @@ async function prefetchNext() {
   const exclude = [...failedPool, ...usedPool, ...badList()];
   const pinned = pinnedAppEmail();
   if (pinned) exclude.push(pinned);
+  exclude.push(OWNER_EMAIL); // owner tidak pernah jadi payer
   try {
     const p = await poolMod.poolCredential(DIR, { exclude, minCredit: MIN_CREDIT, log: (m) => log(m) });
     if (p) prefetched = p;
@@ -272,7 +311,7 @@ async function poolCred(opts) {
     if (!prefetched) await prefetchNext();
     if (!prefetched && usedPool.size) { usedPool.clear(); await prefetchNext(); }
     if (!prefetched) {
-      const p0 = await poolMod.poolCredential(DIR, { exclude: [...failedPool, ...usedPool, ...badList()], minCredit: MIN_CREDIT, log: (m) => log(m) });
+      const p0 = await poolMod.poolCredential(DIR, { exclude: [...failedPool, ...usedPool, ...badList(), OWNER_EMAIL], minCredit: MIN_CREDIT, log: (m) => log(m) });
       if (!p0) throw new Error('tidak ada akun pool dengan kredit cukup');
       return p0;
     }
@@ -285,6 +324,7 @@ async function poolCred(opts) {
   // Akun milik app-proxy tidak boleh dipakai jalur API (hindari dobel pengurangan kredit).
   const pinned = pinnedAppEmail();
   if (pinned) exclude.push(pinned);
+  exclude.push(OWNER_EMAIL); // owner tidak pernah jadi payer
   const p = await poolMod.poolCredential(DIR, { exclude, minCredit: MIN_CREDIT, log: (m) => log(m) });
   if (!p) throw new Error('tidak ada akun pool dengan kredit cukup');
   return p;
@@ -686,6 +726,35 @@ async function mintMainToken() {
   } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 90) }; }
 }
 async function userCred() {
+  // (1) KREDENSIAL OWNER yang dipin (owner-cred.json) = akun login.
+  //     Dipakai untuk identitas + kepemilikan sesi cloud. TIDAK pernah dirotasi.
+  if (ownerCredFile && ownerCredFile.accessToken) {
+    const exp = Number(ownerCredFile.expiresAtMs || 0);
+    const oe = ownerEmailOf();
+    if (!exp || exp - 120000 > Date.now()) {
+      lastGoodUser = { email: oe, token: ownerCredFile.accessToken };
+      return lastGoodUser;
+    }
+    if (ownerRefreshPromise) {
+      const c0 = await ownerRefreshPromise.catch(() => null);
+      if (c0 && c0.accessToken) return { email: oe, token: c0.accessToken };
+      return lastGoodUser;
+    }
+    ownerRefreshPromise = (async () => {
+      try {
+        const om = await import('./lib/oauth.mjs');
+        const c = await om.refreshAccessToken(ownerCredFile.refreshToken || '');
+        ownerCredFile = { email: oe, accessToken: c.accessToken, refreshToken: c.refreshToken || ownerCredFile.refreshToken, expiresAtMs: c.expiresAtMs, at: Date.now() };
+        try { fs.writeFileSync(OWNER_CRED_FILE, JSON.stringify(ownerCredFile, null, 2), 'utf8'); } catch (e) {}
+        log('token owner di-refresh');
+        return ownerCredFile;
+      } catch (e) { log('token owner gagal di-refresh: ' + String((e && e.message) || e).slice(0, 60)); return null; }
+    })();
+    const c = await ownerRefreshPromise.catch(() => null);
+    ownerRefreshPromise = null;
+    if (c && c.accessToken) { lastGoodUser = { email: oe, token: c.accessToken }; return lastGoodUser; }
+    // refresh gagal -> lanjut ke user-oauth.json / mint dari cookie sesi
+  }
   if (!userOAuth || !userOAuth.accessToken) return lastGoodUser;
   const exp = Number(userOAuth.expiresAtMs || 0);
   if (!exp || exp - 120000 > Date.now()) {
@@ -1177,17 +1246,30 @@ async function poolCredForSession(sid) {
 function cors(res) {
   // CORS ketat: TIDAK pakai wildcard. Tanpa header Origin (CLI/klien API) -> tidak ada ACAO,
   // jadi tidak ada situs mana pun yang bisa membaca respons dari browser.
-  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-api-key, authorization');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  // Header app desktop (x-device-id/yy/x-signature) WAJIB diizinkan.
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-api-key, authorization, x-device-id, x-producer-type, x-timestamp, x-signature, yy, unix, token, accept, anthropic-version, openai-beta, x-requested-with');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Max-Age', '600');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 }
 function corsOrigin(res, req) {
   const origin = String((req && req.headers && req.headers.origin) || '');
   const host = String((req && req.headers && req.headers.host) || '');
-  if (!origin || !host) return;
+  if (!origin) return;
+  // Origin app desktop (app://, file://, chrome-extension://) -> browser web
+  // TIDAK bisa memalsukan Origin non-http, jadi aman untuk di-echo.
+  if (/^(app|file|chrome-extension|devtools):/i.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    return;
+  }
+  if (!host) return;
   try {
-    if (new URL(origin).host === host) res.setHeader('Access-Control-Allow-Origin', origin);
+    if (new URL(origin).host === host) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
   } catch (e) {}
 }
 function json(res, code, obj) {
@@ -1969,7 +2051,13 @@ async function handle(req, res) {
   // OPTIONS: hanya path publik yang boleh 204. Path lain ikut gate auth,
   // supaya OPTIONS tidak jadi oracle enumerasi path (F-07).
   if (req.method === 'OPTIONS') {
-    if (PUBLIC_PATHS.has(p)) { cors(res); corsOrigin(res, req); res.writeHead(204); return res.end(); }
+    const o = String(req.headers.origin || '');
+    const appOrigin = /^(app|file|chrome-extension|devtools):/i.test(o);
+    if (PUBLIC_PATHS.has(p) || appOrigin) {
+      cors(res); corsOrigin(res, req);
+      res.writeHead(204, { 'access-control-max-age': '600' });
+      return res.end();
+    }
   }
 
   // ---------- AUTH GATE GLOBAL ----------
@@ -1997,10 +2085,13 @@ async function handle(req, res) {
     // Anti-CSRF / anti-abuse: request lintas-origin ke path app ditolak.
     const origin = req.headers.origin;
     if (origin) {
+      // Origin non-http (app://, file://, chrome-extension://) = app desktop.
+      // Browser web tidak bisa memalsukan Origin seperti itu -> aman diizinkan.
+      const isAppOrigin = /^(app|file|chrome-extension|devtools):/i.test(String(origin));
       let ohost = '';
       try { ohost = new URL(origin).host; } catch (e) {}
       const selfHost = String(req.headers.host || '');
-      if (ohost && ohost !== selfHost) {
+      if (!isAppOrigin && ohost && ohost !== selfHost) {
         return json(res, 403, errBody(p, 'forbidden', 'cross-origin ditolak'));
       }
     }
@@ -2014,7 +2105,12 @@ async function handle(req, res) {
   if (p === '/health') {
     // Minimal untuk publik; detail pool hanya bila terotorisasi.
     if (!hasKey(req, url)) {
-      return json(res, 200, { ok: true, service: 'pool-relay', openMode: OPEN_MODE });
+      return json(res, 200, {
+        ok: true, service: 'pool-relay', openMode: OPEN_MODE,
+        ownerEmail: mask(OWNER_EMAIL), ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
+        poolTurnMode: String(process.env.POOL_RELAY_POOL_TURN || 'always'),
+        ownerInPool: (poolRank() || []).some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
+      });
     }
     const rank = poolRank();
     const exhausted = poolMod.readPoolExhausted(DIR);
@@ -2023,6 +2119,9 @@ async function handle(req, res) {
       apiKeyConfigured: !!API_KEY, openMode: OPEN_MODE, poolAccounts: rank.length,
       poolExhausted: Object.keys(exhausted || {}).length,
       poolTotalCredit: Math.round(rank.reduce((a, b) => a + Number(b.credit || 0), 0)),
+      ownerEmail: ownerEmailOf(), ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
+      ownerInPool: rank.some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
+      poolTurnMode: String(process.env.POOL_RELAY_POOL_TURN || 'always'),
     });
   }
 
