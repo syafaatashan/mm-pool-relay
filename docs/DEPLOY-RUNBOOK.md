@@ -249,7 +249,9 @@ Kalau file itu hilang/berubah, dua jalan (sesuai instruksi owner):
 ### 7.2 API key pool yang hilang
 Kunci lama (di `~/.minimax-code-rotate/api-key.txt`) sudah tidak ada. `fill-service-body.mjs` membuat
 kunci baru (32 byte hex) di `secrets/api-key.txt`. Klien yang memakai kunci lama harus di-update.
-Relay tetap jalan tanpa kunci karena `POOL_RELAY_OPEN=1` (mode terbuka, gate key dilewati).
+Relay TIDAK lagi jalan tanpa kunci: sejak 2026-12-10 gate API key selalu aktif (fail-closed),
+`POOL_RELAY_OPEN` dihapus. Kalau kunci hilang, semua path non-publik membalas 401 - itu
+memang perilaku yang benar (jangan diubah jadi terbuka).
 
 ### 7.3 Ranking kredit & M-Plan
 Tidak ada `credit-ranking.json` (hasil scan 1.900 akun) dan 0 akun punya M-Plan. Relay tetap hidup;

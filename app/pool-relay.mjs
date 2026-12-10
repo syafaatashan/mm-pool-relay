@@ -105,12 +105,14 @@ async function seedBatches(ct) {
 // Override env dipakai untuk instance uji (mis. devtest) tanpa menyentuh key asli.
 const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
 
-// ---------- MODE TERBUKA (POOL_RELAY_OPEN=1) ----------
-// Diminta owner: relay boleh diakses TANPA API key pool - semua endpoint
-// (LLM, agent, app shell, jalur M4) terbuka untuk publik.
-// Rate limit per-IP, anti-CSRF (Origin), dan header keamanan tetap aktif.
-// Set POOL_RELAY_OPEN=0 untuk mengembalikan gate API key.
-const OPEN_MODE = String(process.env.POOL_RELAY_OPEN || '0') === '1';
+// ---------- FAIL-CLOSED (mode terbuka DIHAPUS) ----------
+// 2026-12-10: mode terbuka (POOL_RELAY_OPEN=1) dihapus permanen. Relay ini
+// menghadap internet publik; dengan mode terbuka, surface app (proxy ke
+// agent.minimax.io) bisa dipakai siapa saja memakai kredensial pool owner
+// = open proxy + pengurasan kredit pool. Env POOL_RELAY_OPEN tidak lagi
+// berpengaruh: gate kunci WAJIB untuk semua path non-publik.
+// Rate limit per-IP + anti-CSRF (Origin) + header keamanan tetap aktif.
+const AUTH_REQUIRED = true;
 
 // ---------- Sesi browser (cookie httpOnly) ----------
 // Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
@@ -1341,9 +1343,9 @@ function hasKey(req, url) {
   return validSession(sessionFromReq(req));
 }
 function authorized(req, url) {
-  // MODE TERBUKA: lewati gate API key (diminta owner). Rate limit + anti-CSRF tetap jalan.
-  if (OPEN_MODE) return true;
-  // FAIL-CLOSED: kalau API key tidak terpasang, TOLAK semua (jangan jadi open proxy).
+  // FAIL-CLOSED: tanpa API key pool atau cookie sesi valid -> TOLAK SEMUA.
+  // (a) API key tidak terpasang -> tolak semua, jangan jadi open proxy.
+  // (b) bypass global mode terbuka dihapus 2026-12-10 -> tidak ada jalur lagi.
   // Dulu: 'if (!API_KEY) return true' -> relay jadi open proxy begitu api-key.txt hilang.
   if (!API_KEY) return false;
   return hasKey(req, url);
@@ -2197,17 +2199,17 @@ async function handle(req, res) {
     // Minimal untuk publik; detail pool hanya bila terotorisasi.
     if (!hasKey(req, url)) {
       return json(res, 200, {
-        ok: true, service: 'pool-relay', openMode: OPEN_MODE,
-        ownerEmail: mask(OWNER_EMAIL), ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
+        // PUBLIK: hanya status minimal. Jangan bocorkan email owner, status
+        // pin, atau komposisi pool ke anonim (kebocoran secret = temuan kritis).
+        ok: true, service: 'pool-relay', authRequired: AUTH_REQUIRED,
         poolTurnMode: String(process.env.POOL_RELAY_POOL_TURN || 'always'),
-        ownerInPool: (poolRank() || []).some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
       });
     }
     const rank = poolRank();
     const ps = poolSummary();
     return json(res, 200, {
       ok: true, service: 'pool-relay', upstream: 'https://agent.minimax.io',
-      apiKeyConfigured: !!API_KEY, openMode: OPEN_MODE,
+      apiKeyConfigured: !!API_KEY, authRequired: AUTH_REQUIRED,
       poolAccounts: ps.poolAccounts,
       poolLedgerAccounts: ps.poolLedgerAccounts,
       poolRankedAccounts: ps.poolRankedAccounts,
@@ -2226,8 +2228,13 @@ async function handle(req, res) {
   if (p === '/chat' || p === '/chat/' || p === '/index.html') {
     cors(res);
     const html = fs.readFileSync(path.join(HERE, 'web', 'index.html'), 'utf8')
-      .replace(/__OPEN_MODE__/g, OPEN_MODE ? 'true' : 'false');
-    try { issueSession(res); } catch (e) {}
+      .replace(/__OPEN_MODE__/g, 'false');
+    // TEMUAN KRITIS 2026-12-10: cookie sesi dulu diberikan ke SEMUA pengunjung
+    // /chat tanpa key. Cookie itu yang membypass gate API key untuk semua path
+    // lain (sessionSecret diturunkan dari API_KEY, tapi tokennya gratis untuk
+    // siapa pun yangigganti ke /chat). PERBAIKAN: cookie hanya issued bila
+    // request sudah terotorisasi (API key / cookie sesi valid).
+    if (hasKey(req, url)) { try { issueSession(res); } catch (e) {} }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
@@ -2236,7 +2243,7 @@ async function handle(req, res) {
   // Status: akun pool yang dipakai app-proxy + sisa kreditnya (disamarkan).
   if (p === '/app-status') {
     // HARDENING: detail status hanya untuk terotorisasi; anonim dapat ringkasan minimal.
-    if (!hasKey(req, url)) return json(res, 200, { ok: true, service: 'pool-relay', openMode: OPEN_MODE });
+    if (!hasKey(req, url)) return json(res, 200, { ok: true, service: 'pool-relay', authRequired: AUTH_REQUIRED });
     const a = await appCred();
     const ident = await appIdentityInfo();
     const left = a ? await liveCredit(a.email, a.token) : null;
@@ -2287,6 +2294,7 @@ async function handle(req, res) {
   // Bukti kebocoran (live, 2026-12-10): tanpa key /v1/models & /models balas 200
   // berisi daftar model, padahal /v1/messages & /v1/chat/completions sudah 401.
   if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk daftar model'));
     if (!hasKey(req, url)) {
       return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
     }
@@ -2327,6 +2335,8 @@ async function handle(req, res) {
 
   // ---- status fleet M-Plan (N akun, berbasis kuota) ----
   if (p === '/m4/fleet' && req.method === 'GET') {
+    // HARDENING 2026-12-10: /m4/fleet membocorkan baris per-akun (email + kuota).
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/fleet'));
     const fs2 = activator.fleetStatus();
     return json(res, 200, {
       accounts: fs2.accounts, withQuota: fs2.withQuota, quarantined: fs2.quarantined,
@@ -2380,10 +2390,12 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, email: mask(seed.email), gid: !!gid, hint: 'verifikasi dengan /m4/status' });
   }
   if (p === '/m4/seed' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/seed'));
     const s = await m4Seed();
     return json(res, 200, { seeded: !!(s && s.accessToken), email: s ? mask(s.email) : null, gid: !!(s && s.gid) });
   }
   if (p === '/m4/models' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/models'));
     // FAIL-CLOSED: sama seperti /v1/models -> tanpa key ditolak.
     if (!hasKey(req, url)) {
       return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
@@ -2401,6 +2413,7 @@ async function handle(req, res) {
 
   // ---- ATURAN PEMAKAIAN M4 (rule engine) ----
   if (p === '/m4/rules' && (req.method === 'GET' || req.method === 'POST')) {
+    if (req.method === 'GET' && !hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules'));
     if (req.method === 'POST') {
       if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk mengubah /m4/rules'));
       const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
@@ -2611,7 +2624,7 @@ async function handle(req, res) {
     return json(res, 200, {
       ok: true,
       service: 'pool-relay',
-      openMode: String(process.env.POOL_RELAY_OPEN || '0') === '1',
+      authRequired: AUTH_REQUIRED,
       byok: {
         anthropicBaseURL: 'https://relay.ashan.my.id/v1',
         openaiBaseURL: 'https://relay.ashan.my.id/v1',
@@ -2632,6 +2645,7 @@ async function handle(req, res) {
     return json(res, 200, Object.assign({ ok: true, enabled: true }, apiModeStatus(mode)));
   }
   if (p === '/relay/models' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/models'));
     const st = activator.status();
     const rl = rules.get();
     return json(res, 200, {
@@ -2873,7 +2887,8 @@ async function handle(req, res) {
   // Semua path lain -> APP ASLI https://agent.minimax.io (Jalur Pool: identitas dikunci, kredit dari pool).
   // HARDENING: browser shell harus punya cookie sesi supaya query kredit via /__platform
   // (platform.minimax.io) tetap terotorisasi tanpa menyuntik API key ke halaman.
-  if (String(req.headers.accept || '').includes('text/html')) { try { issueSession(res); } catch (e) {} }
+  // Cookie sesi hanya untuk request yang sudah terotorisasi (tidak pernah untuk anonim).
+  if (hasKey(req, url) && String(req.headers.accept || '').includes('text/html')) { try { issueSession(res); } catch (e) {} }
   return appProxy.handleAppProxy(req, res, url, APP_CTX);
 }
 
@@ -2972,9 +2987,7 @@ server.listen(PORT, HOST, () => {
     log('check-in otomatis aktif (tick ' + Math.round(checkin.cfg.intervalMs / 60000) + ' menit, concurrency ' + checkin.cfg.concurrency + ')');
   }
   }
-  log('mode akses: ' + (OPEN_MODE
-    ? 'TERBUKA - surface app terbuka tanpa API key pool (POOL_RELAY_OPEN=1). Jalur LLM (v1/messages, v1/chat/completions, v1/models, /models, m4/*, api/agent/*) TETAP fail-closed: wajib API key. Rate limit per-IP + anti-CSRF aktif.'
-    : 'TERTUTUP - API key pool wajib (kecuali /health, /chat, /favicon.ico).'));
+  log('mode akses: TERTUTUP - API key pool wajib untuk semua path selain /health (minimal, tanpa key) dan /chat (shell statis). Mode terbuka dihapus 2026-12-10.');
   log('api key pool: ' + (API_KEY ? 'terpasang' : 'TIDAK ADA - FAIL-CLOSED (semua endpoint selain /health akan menolak 401)'));
   log('upstream: https://agent.minimax.io (server MiniMax asli)');
   log('app asli   : / (proxy ke agent.minimax.io)   chat ringkas: /chat');

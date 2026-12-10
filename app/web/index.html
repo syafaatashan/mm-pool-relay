@@ -169,8 +169,8 @@ async function health() {
     const r = await fetch('/health');
     const j = await r.json();
     dot.className = 'dot ' + (j.ok ? 'ok' : 'err');
-    acct.textContent = j.poolAccounts ? ('pool ' + j.poolAccounts + ' akun') : (j.openMode ? 'mode terbuka' : 'pool 0 akun');
-    hint.textContent = j.poolTotalCredit ? ('kredit total ' + Math.round((j.poolTotalCredit || 0) / 1000) + 'k') : (j.openMode ? 'tanpa API key' : '');
+    acct.textContent = j.poolAccounts ? ('pool ' + j.poolAccounts + ' akun') : ((j.authRequired === false) ? 'mode terbuka' : 'pool 0 akun');
+    hint.textContent = j.poolTotalCredit ? ('kredit total ' + Math.round((j.poolTotalCredit || 0) / 1000) + 'k') : ((j.authRequired === false) ? 'tanpa API key' : '');
   } catch (e) { dot.className = 'dot err'; }
 }
 
