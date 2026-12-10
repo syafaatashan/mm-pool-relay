@@ -820,10 +820,17 @@ export async function handleAppProxy(req, res, url, ctx) {
                 try {
                   const j4 = JSON.parse(txt);
                   const arr4 = (j4 && (j4.messages || (j4.data && j4.data.messages))) || [];
-                  if (Array.isArray(arr4) && arr4.length) {
+                  // Merge HARUS jalan walau upstream kosong: sesi yang turn-nya
+                  // dilayani relay (pool) tidak ada di history upstream.
+                  if (Array.isArray(arr4)) {
                     const have = new Set(arr4.map((m) => String((m || {}).msg_content || '')));
                     const add = extra.filter((m) => !have.has(String(m.content || ''))).map((m) => ({ msg_id: 'relay-' + m.ts + '-' + Math.random().toString(36).slice(2, 8), role: m.role, msg_type: 1, msg_content: m.content, timestamp: m.ts }));
-                    if (add.length) { if (j4.messages) j4.messages = arr4.concat(add); else if (j4.data && j4.data.messages) j4.data.messages = arr4.concat(add); txt = JSON.stringify(j4); }
+                    if (add.length) {
+                      if (j4.messages) j4.messages = arr4.concat(add);
+                      else if (j4.data && j4.data.messages) j4.data.messages = arr4.concat(add);
+                      else j4.messages = arr4.concat(add);
+                      txt = JSON.stringify(j4);
+                    }
                   }
                 } catch (e) {}
               }
