@@ -1209,6 +1209,34 @@ const APP_CTX = {
   agentOwner: (id) => agentOwnerOf(id),
   agentIdFor: (email) => agentIdFor(email),
   recordAgentOwner: (id, email) => { if (!id || !email) return; agentOwners[String(id)] = email; saveAgentOwners(); },
+  // Akun POOL yang punya daftar agent -> dipakai untuk daftar agent SPA /mavis.
+  // Wajib pool: sesi yang lahir dari agent pool dibayar pool (T1: vendor
+  // menolak turn lintas-akun 1406010061 -> billing mengikat pemilik sesi).
+  agentListCred: async () => {
+    try {
+      const p0 = await poolCred({ rotate: true });
+      if (p0) {
+        const r0 = await cloudGet(p0.token, '/minimax-cloud/api/v1/agent');
+        const a0 = (r0 && r0.json && r0.json.agents) || [];
+        if (a0.length) {
+          for (const a of a0) { const id = String((a && (a.name || a.agent_id || a.id)) || ''); if (id) { agentOwners[id] = p0.email; } }
+          saveAgentOwners();
+          return p0;
+        }
+      }
+      const pc = await pinnedCred();
+      if (pc) {
+        const r1 = await cloudGet(pc.token, '/minimax-cloud/api/v1/agent');
+        const a1 = (r1 && r1.json && r1.json.agents) || [];
+        if (a1.length) {
+          for (const a of a1) { const id = String((a && (a.name || a.agent_id || a.id)) || ''); if (id) { agentOwners[id] = pc.email; } }
+          saveAgentOwners();
+          return pc;
+        }
+      }
+    } catch (e) {}
+    return null;
+  },
   userCred: () => userCred(),
   ownerCred: (sid) => ownerCred(sid),
   recordSession: (sid, email) => recordSession(sid, email),

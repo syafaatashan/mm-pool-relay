@@ -723,8 +723,7 @@ export async function handleAppProxy(req, res, url, ctx) {
       // milik pool -> session dibuat pool -> tagihan ke pool. Akun utama tetap
       // jadi identitas UI (fake JWT + merge sidebar).
       if (method === 'GET' && /^\/minimax-cloud\/api\/v1\/agent(\/get)?$/.test(url.pathname)) {
-        const d0 = await ctx.dedicatedCred();
-        if (d0) candidates.push(d0);
+        if (ctx.agentListCred) { const a0 = await ctx.agentListCred(); if (a0) candidates.push(a0); }
       }
       candidates.push(userCred);
       if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
