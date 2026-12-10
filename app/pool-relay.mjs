@@ -2764,6 +2764,46 @@ const server = http.createServer((req, res) => {
     else { try { res.end(); } catch (e2) {} }
   }).finally(() => { try { INFLIGHT--; } catch (e3) {} });
 });
+// ---------- WEBSOCKET PROXY (agent-stream) ----------
+// SPA /mavis di-bundle: window.fetch/XHR/EventSource/WS diarahkan ke origin
+// relay (script injectScript: agent-stream.minimax.io -> location.origin).
+// Jadi relay HARUS serve upgrade WS: forward ke wss://agent-stream.minimax.io
+// dengan bearer PEMILIK SESI (akun pool) -> vendor menagih pool, frame
+// streams balik ke browser sehingga jawaban muncul di halaman.
+server.on('upgrade', async (req, socket, head) => {
+  try {
+    const u = new URL(req.url || '/', 'http://x');
+    const sidM = String(u.searchParams.get('session_id') || u.searchParams.get('sessionId') || u.searchParams.get('sid') || ((u.pathname.match(/(\d{15,})/) || [])[1]) || '');
+    let cred = null;
+    try { if (sidM && APP_CTX.ownerCred) cred = await APP_CTX.ownerCred(sidM); } catch (e) {}
+    if (!cred) { try { if (APP_CTX.dedicatedCred) cred = await APP_CTX.dedicatedCred(); } catch (e) {} }
+    if (!cred) { try { if (APP_CTX.poolCred) cred = await APP_CTX.poolCred(); } catch (e) {} }
+    if (!cred || !cred.token) { try { socket.destroy(); } catch (e) {} return; }
+    const target = new URL('https://agent-stream.minimax.io' + (req.url || '/'));
+    target.searchParams.delete('token');
+    const headers = Object.assign({}, req.headers, {
+      host: 'agent-stream.minimax.io',
+      authorization: 'Bearer ' + cred.token,
+      origin: 'https://agent.minimax.io',
+    });
+    delete headers['cookie'];
+    const upReq = https.request({ host: target.hostname, port: 443, path: target.pathname + target.search, method: 'GET', headers });
+    upReq.on('upgrade', (res, upSocket, upHead) => {
+      try {
+        socket.write('HTTP/1.1 101 Switching Protocols\r\n' + Object.entries(res.headers || {}).map(([k, v]) => k + ': ' + v).join('\r\n') + '\r\n\r\n');
+      } catch (e) {}
+      try { if (upHead && upHead.length) socket.unshift(upHead); } catch (e) {}
+      try { if (head && head.length) upSocket.unshift(head); } catch (e) {}
+      upSocket.pipe(socket); socket.pipe(upSocket);
+      upSocket.on('error', () => { try { socket.destroy(); } catch (e) {} });
+      socket.on('error', () => { try { upSocket.destroy(); } catch (e) {} });
+      log('WS ' + target.pathname + ' -> ' + (cred.email ? mask(cred.email) : 'pool'));
+    });
+    upReq.on('error', (e) => { try { socket.destroy(); } catch (e2) {} });
+    upReq.end();
+  } catch (e) { try { socket.destroy(); } catch (e2) {} }
+});
+
 server.listen(PORT, HOST, () => {
   log('pool-relay listen di http://' + HOST + ':' + PORT);
   // Aktivator M-Plan: tiap interval verifikasi kuota + refresh token + pin otomatis.

@@ -678,13 +678,18 @@ export async function handleAppProxy(req, res, url, ctx) {
     // TAPI hanya untuk flow biasa: untuk agent/project akun identitas harus jadi #1,
     // kalau last-good (akun pool acak) mendahului -> project/agent list dijawab akun yg salah.
     if (isAgentSession) {
-      // BUAT SESI -> AKUN UTAMA (akun cookies user). Sesi TETAP milik akun ini
-      // supaya history relay == agent.minimax.io. Tagihan credit TIDAK dipindah
-      // dengan memindahkan sesi, tapi lewat jalur api key terpadu (custom provider
-      // /mavis/api/v1/llm) yang memakai kredit kumpulan pool.
-      if (userCred) candidates.push(userCred);
-      if (devCred) candidates.push(devCred);
+      // BUAT SESI -> AKUN POOL. BUKT (T1, 2026-12-10): vendor menolak turn
+      // lintas-akun dengan 1406010061 'session ownership denied' -> cloud
+      // runner SELALU menagih PEMILIK SESI. Jadi agar tagihan jatuh ke pool,
+      // sesi harus lahir dari akun pool (identitas UI tetap akun login lewat
+      // fake JWT + merge sidebar).
+      if (agentId && ctx.agentOwner && ctx.credForEmail) {
+        const ow = await ctx.agentOwner(agentId);
+        if (ow) { const oc = await ctx.credForEmail(ow); if (oc) candidates.push(oc); }
+      }
       candidates.push(...(await ctx.candidateCreds(3)));
+      if (devCred) candidates.push(devCred);
+      if (userCred) candidates.push(userCred); // fallback terakhir (bayar owner)
     } else if (runPath) {
       // Jalur agent-run/chat (di sinilah kredit的消费) -> AKUN POOL.
       // Kredit type-2 akun utama tidak tersedot oleh traffic relay.
@@ -714,6 +719,13 @@ export async function handleAppProxy(req, res, url, ctx) {
         // ke akun pool, isinya beda -> history relay != agent.minimax.io.
         candidates.push(userCred);
       } else {
+      // Daftar agent (GET /minimax-cloud/api/v1/agent) -> AKUN POOL: id agent
+      // milik pool -> session dibuat pool -> tagihan ke pool. Akun utama tetap
+      // jadi identitas UI (fake JWT + merge sidebar).
+      if (method === 'GET' && /^\/minimax-cloud\/api\/v1\/agent(\/get)?$/.test(url.pathname)) {
+        const d0 = await ctx.dedicatedCred();
+        if (d0) candidates.push(d0);
+      }
       candidates.push(userCred);
       if (method === 'GET' && LAST_GOOD && Date.now() - LAST_GOOD.at < LAST_GOOD_TTL) candidates.push(LAST_GOOD.cred);
       const d = await ctx.dedicatedCred();
