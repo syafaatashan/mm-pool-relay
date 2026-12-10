@@ -30,6 +30,7 @@ import { createCreditService } from './m4-credits.mjs';
 import { createCreditEngine } from './m4-credit-engine.mjs';
 import { createUsageMeter } from './m4-usage-meter.mjs';
 import { createCheckinService } from './checkin.mjs';
+import { createRankingService } from './pool-ranking.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROTATE = path.join(HERE, '..', 'electron-rotate');
@@ -1415,6 +1416,8 @@ function poolRefresh() {
   try { POOL_MEM.rank = poolMod.readPoolRanking(DIR) || []; } catch (e) { POOL_MEM.rank = []; }
   POOL_MEM.at = Date.now();
 }
+// Paksa baca ulang file state (ranking/tokens) pada permintaan berikutnya.
+function invalidatePoolCache() { POOL_MEM.at = 0; }
 function poolTokens() {
   if (!POOL_MEM.tokens || Date.now() - POOL_MEM.at > POOL_TTL) poolRefresh();
   return POOL_MEM.tokens;
@@ -1422,6 +1425,38 @@ function poolTokens() {
 function poolRank() {
   if (!POOL_MEM.rank || Date.now() - POOL_MEM.at > POOL_TTL) poolRefresh();
   return POOL_MEM.rank;
+}
+// Ringkasan pool untuk /health & /app-status.
+// Angka di sini harus mencerminkan POOL SEBENARNYA: jumlah akun di ledger
+// (accounts.env), jumlah yang sudah terukur kreditnya, dan total kredit type-2.
+// Sebelum ada pemindai ranking, semua angka ini 0 padahal pool berisi 1900 akun.
+function poolSummary() {
+  const rank = poolRank() || [];
+  let ledger = 0;
+  try { ledger = (poolMod.readPoolAccounts(accountsFile()).accounts || []).length; } catch (e) {}
+  let withToken = 0;
+  try {
+    const toks = poolTokens() || {};
+    const now = Date.now();
+    for (const e of Object.keys(toks)) {
+      const rec = toks[e] || {};
+      if (rec.accessToken && (!rec.expiresAtMs || Number(rec.expiresAtMs) - now > 5 * 60 * 1000)) withToken++;
+    }
+  } catch (e) {}
+  let exhausted = {};
+  try { exhausted = poolMod.readPoolExhausted(DIR) || {}; } catch (e) {}
+  const rk = rankingService ? rankingService.status() : null;
+  return {
+    poolAccounts: ledger || rank.length,
+    poolLedgerAccounts: ledger,
+    poolRankedAccounts: rank.length,
+    poolAccountsWithToken: withToken,
+    poolTotalCredit: Math.round(rank.reduce((a, b) => a + Number(b.credit || 0), 0)),
+    poolExhausted: Object.keys(exhausted).length,
+    poolRankingAt: rk ? Number(rk.rankingAt || 0) : 0,
+    poolRankingScanned: rk ? Number(rk.scanned || 0) : 0,
+    poolRankingFailed: rk ? Number(rk.failed || 0) : 0,
+  };
 }
 configureBilling({ DIR, rules, m4Seed, readPoolTokens: () => (poolTokens() || {}) });
 
@@ -1433,6 +1468,25 @@ const checkin = createCheckinService({
   readPoolTokens: () => poolTokens() || {},
   writePoolTokens: (m) => poolMod.writePoolTokens(DIR, m),
   busy: () => INFLIGHT
+});
+// ---- PEMINDAI RANKING KREDIT POOL ----
+// Membuat credit-ranking.json di state dir (volume persisten /app/state) supaya:
+//   1) /health & /app-status melaporkan pool sungguhan (sebelumnya 0),
+//   2) rotasi memakai akun dengan kredit terbesar lebih dulu,
+//   3) akun yang kreditnya habis ditandai di exhausted-accounts.json.
+const rankingService = createRankingService({
+  poolMod: poolMod,
+  oauthMod: oauthMod,
+  dir: DIR,
+  log: (m) => log(m),
+  mask: (e) => mask(e),
+  accountsFile: () => accountsFile(),
+  concurrency: Number(process.env.POOL_RELAY_RANKING_CONCURRENCY || 8),
+  minCredit: MIN_CREDIT,
+  loginBudget: Number(process.env.POOL_RELAY_RANKING_LOGIN_BUDGET || 30),
+  // Ranking baru ditulis -> cache memori harus langsung kedaluwarsa,
+  // supaya /health & /app-status tidak melapor 0 sampai 15 detik.
+  onWritten: () => { invalidatePoolCache(); }
 });
 // Layanan konversi kredit type-2 (Free/Check-in) -> type-1 (Purchased) untuk M4.
 // Kredensial akun pool (email|password): env -> file state container -> file laptop.
@@ -2150,12 +2204,18 @@ async function handle(req, res) {
       });
     }
     const rank = poolRank();
-    const exhausted = poolMod.readPoolExhausted(DIR);
+    const ps = poolSummary();
     return json(res, 200, {
       ok: true, service: 'pool-relay', upstream: 'https://agent.minimax.io',
-      apiKeyConfigured: !!API_KEY, openMode: OPEN_MODE, poolAccounts: rank.length,
-      poolExhausted: Object.keys(exhausted || {}).length,
-      poolTotalCredit: Math.round(rank.reduce((a, b) => a + Number(b.credit || 0), 0)),
+      apiKeyConfigured: !!API_KEY, openMode: OPEN_MODE,
+      poolAccounts: ps.poolAccounts,
+      poolLedgerAccounts: ps.poolLedgerAccounts,
+      poolRankedAccounts: ps.poolRankedAccounts,
+      poolAccountsWithToken: ps.poolAccountsWithToken,
+      poolExhausted: ps.poolExhausted,
+      poolTotalCredit: ps.poolTotalCredit,
+      poolRankingAt: ps.poolRankingAt,
+      poolRankingScanned: ps.poolRankingScanned,
       ownerEmail: ownerEmailOf(), ownerPinned: !!(ownerCredFile && ownerCredFile.accessToken),
       ownerInPool: rank.some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
       poolTurnMode: String(process.env.POOL_RELAY_POOL_TURN || 'always'),
@@ -2181,6 +2241,7 @@ async function handle(req, res) {
     const ident = await appIdentityInfo();
     const left = a ? await liveCredit(a.email, a.token) : null;
     const rank = poolRank() || [];
+    const ps = poolSummary();
     return json(res, 200, {
       lane: 'pool',
       uiIdentity: ident.name || 'MiniMax504995',
@@ -2188,9 +2249,15 @@ async function handle(req, res) {
       appAccount: a ? String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1] : null,
       appRemainingCredit: left,
       switchWhenBelow: APP_MIN_CREDIT,
-      poolAccounts: rank.length,
-      poolTotalCredit: Math.round(rank.reduce((a2, b2) => a2 + Number(b2.credit || 0), 0)),
-      exhausted: Object.keys(poolMod.readPoolExhausted(DIR) || {}).length,
+      poolAccounts: ps.poolAccounts,
+      poolLedgerAccounts: ps.poolLedgerAccounts,
+      poolRankedAccounts: ps.poolRankedAccounts,
+      poolAccountsWithToken: ps.poolAccountsWithToken,
+      poolTotalCredit: ps.poolTotalCredit,
+      poolExhausted: ps.poolExhausted,
+      poolRankingAt: ps.poolRankingAt,
+      poolRankingScanned: ps.poolRankingScanned,
+      exhausted: ps.poolExhausted,
       apiRotate: API_ROTATE,
       apiAccountsUsed: usedPool.size,
       appSessionsMapped: Object.keys(appSessions).length,
@@ -2198,8 +2265,31 @@ async function handle(req, res) {
     });
   }
 
+  // ---- monitoring ranking pool ----
+  // GET  /pool/ranking        -> ringkasan angka pool (tanpa email mentah)
+  // POST /pool/ranking/refresh -> paksa pindai ulang (limit=N untuk uji cepat)
+  if (p === '/pool/ranking' && req.method === 'GET') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /pool/ranking'));
+    const ps = poolSummary();
+    const rk = rankingService ? rankingService.status() : null;
+    return json(res, 200, Object.assign({ ok: true }, ps, { ranking: rk }));
+  }
+  if (p === '/pool/ranking/refresh' && req.method === 'POST') {
+    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /pool/ranking/refresh'));
+    const lim = Number(url.searchParams.get('limit') || 0);
+    const r = await rankingService.refresh({ limit: lim });
+    const ps = poolSummary();
+    return json(res, 200, Object.assign({ ok: true, refreshed: true }, ps, { ranking: r }));
+  }
+
   // ---- model list (LLM endpoint) ----
+  // FAIL-CLOSED: daftar model adalah endpoint LLM -> WAJIB API key / cookie sesi.
+  // Bukti kebocoran (live, 2026-12-10): tanpa key /v1/models & /models balas 200
+  // berisi daftar model, padahal /v1/messages & /v1/chat/completions sudah 401.
   if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
+    if (!hasKey(req, url)) {
+      return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
+    }
     const now = Math.floor(Date.now() / 1000);
     return json(res, 200, { object: 'list', data: MODEL_LIST.map((id) => ({ id, object: 'model', created: now, owned_by: 'minimax-pool' })) });
   }
@@ -2294,6 +2384,10 @@ async function handle(req, res) {
     return json(res, 200, { seeded: !!(s && s.accessToken), email: s ? mask(s.email) : null, gid: !!(s && s.gid) });
   }
   if (p === '/m4/models' && req.method === 'GET') {
+    // FAIL-CLOSED: sama seperti /v1/models -> tanpa key ditolak.
+    if (!hasKey(req, url)) {
+      return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
+    }
     const now = Math.floor(Date.now() / 1000);
     return json(res, 200, {
       object: 'list',
@@ -2843,6 +2937,9 @@ server.on('upgrade', async (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   log('pool-relay listen di http://' + HOST + ':' + PORT);
+  // Pemindai ranking pool: menulis credit-ranking.json + exhausted-accounts.json
+  // ke state dir (volume persisten) -> /health melaporkan pool sungguhan.
+  try { rankingService.start(); } catch (e) { log('WARN ranking service: ' + String((e && e.message) || e)); }
   // Aktivator M-Plan: tiap interval verifikasi kuota + refresh token + pin otomatis.
   const tickMs = Number(process.env.POOL_RELAY_M4_TICK_MS || 15 * 60 * 1000);
   if (tickMs > 0) {
@@ -2876,7 +2973,7 @@ server.listen(PORT, HOST, () => {
   }
   }
   log('mode akses: ' + (OPEN_MODE
-    ? 'TERBUKA - semua endpoint terbuka tanpa API key pool (POOL_RELAY_OPEN=1). Rate limit per-IP + anti-CSRF tetap aktif.'
+    ? 'TERBUKA - surface app terbuka tanpa API key pool (POOL_RELAY_OPEN=1). Jalur LLM (v1/messages, v1/chat/completions, v1/models, /models, m4/*, api/agent/*) TETAP fail-closed: wajib API key. Rate limit per-IP + anti-CSRF aktif.'
     : 'TERTUTUP - API key pool wajib (kecuali /health, /chat, /favicon.ico).'));
   log('api key pool: ' + (API_KEY ? 'terpasang' : 'TIDAK ADA - FAIL-CLOSED (semua endpoint selain /health akan menolak 401)'));
   log('upstream: https://agent.minimax.io (server MiniMax asli)');
