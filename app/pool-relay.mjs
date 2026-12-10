@@ -385,6 +385,23 @@ function migrateOwnerMaps() {
 }
 migrateOwnerMaps();
 const MIN_CREDIT = Number(process.env.POOL_RELAY_MIN_CREDIT || 20);
+// ---------- PETA SESI CLOUD (session_id -> akun pemilik) ----------
+// File dibuat kalau belum ada. Sebelumnya readFileSync tanpa try/catch ->
+// ENOENT -> HTTP 500 setiap kali sesi dibuat di container yang belum pernah
+// punya sesi (bug laten yang baru muncul setelah jalur owner aktif).
+function loadSessionState() {
+  const f = path.join(DIR, 'cloud-pool-state.json');
+  try {
+    const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (j && typeof j === 'object') { j.sessions = j.sessions || {}; return j; }
+  } catch (e) { /* belum ada / rusak -> buat baru */ }
+  return { sessions: {} };
+}
+function saveSessionState(st) {
+  const f = path.join(DIR, 'cloud-pool-state.json');
+  try { fs.writeFileSync(f, JSON.stringify(st, null, 2), 'utf8'); }
+  catch (e) { log('WARN simpan state sesi gagal: ' + String((e && e.message) || e).slice(0, 60)); }
+}
 let prefetched = null;        // kredensial akun berikutnya (sudah di-token-kan)
 let prefetchBusy = false;
 async function prefetchNext() {
@@ -2913,10 +2930,9 @@ async function handle(req, res) {
       const r = await cloudPostJson(acct.token, '/minimax-cloud/api/v1/agent/' + encodeURIComponent(name) + '/session' + AGENT_QUERY, { title: body.title || ('relay-' + Date.now()) });
       const sid = (r.json && r.json.session_id) || '';
       if (sid) {
-        const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
-        st.sessions = st.sessions || {};
+        const st = loadSessionState();
         st.sessions[sid] = acct.email;
-        fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
+        saveSessionState(st);
         return json(res, 200, { session_id: sid, agent_name: name, account: mask(acct.email), account_source: acct.source });
       }
       lastErr = 'HTTP ' + r.status + ' ' + String(r.text || '').slice(0, 120);
@@ -2944,9 +2960,9 @@ async function handle(req, res) {
     if (!token) {
       const pool = await poolCred();
       token = pool.token;
-      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
-      st.sessions = st.sessions || {}; st.sessions[sid] = pool.email;
-      fs.writeFileSync(path.join(DIR, 'cloud-pool-state.json'), JSON.stringify(st, null, 2), 'utf8');
+      const st = loadSessionState();
+      st.sessions[sid] = pool.email;
+      saveSessionState(st);
     }
     const agentName = body.agent_name || body.agent || '';
     const p2 = '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '/message' + AGENT_QUERY;
@@ -3020,7 +3036,7 @@ async function handle(req, res) {
     if (!sid) return json(res, 400, { error: { message: 'parameter session wajib' } });
     let token = null;
     try {
-      const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
+      const st = loadSessionState();
       const owner = (st.sessions || {})[sid];
       if (owner) { const sc = await sessionCredFor(owner); if (sc && sc.token) token = sc.token; }
     } catch (e) {}
