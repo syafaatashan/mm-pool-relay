@@ -2438,7 +2438,7 @@ async function handle(req, res) {
     });
   }
   if (p === '/owner/credential' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/credential'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/credential'));
     const rawb = await bodyOf(req);
     let b = null; try { b = JSON.parse(rawb || '{}'); } catch (e) {}
     const em = String((b && b.email) || '').trim().toLowerCase();
@@ -2459,12 +2459,12 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, ownerEmail: mask(rec.email), ownerPinned: true, expiresAtMs: rec.expiresAtMs, hasRefresh: !!rec.refreshToken });
   }
   if (p === '/owner/device/start' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/start'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/start'));
     const r = await ownerDeviceStart();
     return json(res, r.ok ? 200 : 502, r);
   }
   if (p === '/owner/device/poll' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/poll'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/poll'));
     const r = await ownerDevicePoll();
     return json(res, r.ok ? 200 : 202, r);
   }
@@ -2479,7 +2479,7 @@ async function handle(req, res) {
     return json(res, 200, Object.assign({ ok: true }, ps, { ranking: rk }));
   }
   if (p === '/pool/ranking/refresh' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /pool/ranking/refresh'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /pool/ranking/refresh'));
     const lim = Number(url.searchParams.get('limit') || 0);
     const r = await rankingService.refresh({ limit: lim });
     const ps = poolSummary();
@@ -2503,7 +2503,7 @@ async function handle(req, res) {
   if (p === '/m4/verify' && req.method === 'POST') {
     // AUDIT 2026-12-05: endpoint ini memicu verifikasi ke MiniMax + mengubah state.
     // Wajib API key / cookie sesi - jangan sampai bisa dipicu anonim.
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/verify'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/verify'));
     const rank = (poolRank() || []).map((a) => a.email).filter(Boolean);
     const st = activator.readState();
     const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
@@ -2532,7 +2532,7 @@ async function handle(req, res) {
   // ---- status fleet M-Plan (N akun, berbasis kuota) ----
   if (p === '/m4/fleet' && req.method === 'GET') {
     // HARDENING 2026-12-10: /m4/fleet membocorkan baris per-akun (email + kuota).
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/fleet'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/fleet'));
     const fs2 = activator.fleetStatus();
     return json(res, 200, {
       accounts: fs2.accounts, withQuota: fs2.withQuota, quarantined: fs2.quarantined,
@@ -2562,7 +2562,7 @@ async function handle(req, res) {
   if (p === '/m4/seed' && req.method === 'POST') {
     // WAJIB API key relay: relay ini publik (mode terbuka), jadi endpoint
     // yang menulis kredensial ke state TIDAK boleh terbuka untuk siapa pun.
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/seed'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/seed'));
     const raw = await bodyOf(req);
     let b = null; try { b = JSON.parse(raw); } catch (e) {}
     const email = String((b && b.email) || '').trim();
@@ -2586,7 +2586,7 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, email: mask(seed.email), gid: !!gid, hint: 'verifikasi dengan /m4/status' });
   }
   if (p === '/m4/seed' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/seed'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/seed'));
     const s = await m4Seed();
     return json(res, 200, { seeded: !!(s && s.accessToken), email: s ? mask(s.email) : null, gid: !!(s && s.gid) });
   }
@@ -2611,7 +2611,7 @@ async function handle(req, res) {
   if (p === '/m4/rules' && (req.method === 'GET' || req.method === 'POST')) {
     if (req.method === 'GET' && !openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules'));
     if (req.method === 'POST') {
-      if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk mengubah /m4/rules'));
+      if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk mengubah /m4/rules'));
       const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
       // HARDENING: buang key prototype-pollution di semua level.
       const patch = sanitizePatch(b && typeof b === 'object' && !Array.isArray(b) ? b : {}, 0);
@@ -2630,7 +2630,7 @@ async function handle(req, res) {
     });
   }
   if (p === '/m4/rules/enforce' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules/enforce'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules/enforce'));
     const out = await enforceM4Rules();
     return json(res, 200, out);
   }
@@ -2638,11 +2638,11 @@ async function handle(req, res) {
   // ---- KONVERSI KREDIT type-2 -> type-1 (backend) ----
   if (p === '/relay/credits' && req.method === 'GET') {
     // AUDIT 2026-12-05: membocorkan ledger kredit semua akun pool (73 akun / saldo).
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits'));
     return json(res, 200, { ok: true, service: 'pool-relay credit-converter', summary: creditService.summary() });
   }
   if (p === '/relay/credits/scan' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/scan'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/scan'));
     const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
     const rows = await creditService.scan(Number((b && b.limit) || 12));
     // Pledge type-2 -> type-1-equivalent per akun (akuntansi relay). Tanpa ini
@@ -2667,7 +2667,7 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, scanned: rows.length, pledged: pledged, convertedAccounts: convAcc, convertedTotal: convTotal, rows: rows, summary: creditService.summary(), engine: creditEngine.summary(), convert: convertLedger.summary() });
   }
   if (p === '/relay/credits/convert' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/convert'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/convert'));
     const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
     let results = [];
     const single = b && b.email && b.accessToken;
@@ -2703,11 +2703,11 @@ async function handle(req, res) {
 
   // ---- PENAGIHAN USAGE LOKAL (di luar server MiniMax) ----
   if (p === '/m4/usage' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage'));
     return json(res, 200, { ok: true, usage: usageMeter.summary(new URL(req.url, 'http://x').searchParams.get('period') || null) });
   }
   if (p === '/m4/usage/invoice' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage/invoice'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage/invoice'));
     const q = new URL(req.url, 'http://x').searchParams;
     const inv = usageMeter.invoice(q.get('tenant') || null, q.get('period') || null);
     if ((q.get('format') || '').toLowerCase() === 'csv') {
@@ -2718,18 +2718,18 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, invoice: inv });
   }
   if (p === '/m4/usage/quota' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage/quota'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/usage/quota'));
     return json(res, 200, { ok: true, quota: usageMeter.quotaOf(new URL(req.url, 'http://x').searchParams.get('tenant') || 'anonymous') });
   }
 
   // ---- FITUR OWNER: konversi type-2 -> type-1 (d luar jalur resmi) ----
   if (p === '/m4/budget' && req.method === 'GET') {
     // AUDIT 2026-12-05: engine + ledger (saldo pool) bocor tanpa key.
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/budget'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/budget'));
     return json(res, 200, { ok: true, engine: creditEngine.summary(), ledger: creditService.summary() });
   }
   if (p === '/m4/convert/owner' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/convert/owner'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/convert/owner'));
     const led = creditService.ledger();
     const accs = Object.entries(led.accounts || {});
     let n = 0;
@@ -2743,11 +2743,11 @@ async function handle(req, res) {
 
   // ---- CHECK-IN HARIAN (bonus 400 kredit per akun pool) ----
   if (p === '/relay/checkin' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin'));
     return json(res, 200, { ok: true, service: 'pool-relay check-in', cfg: checkin.cfg, summary: checkin.summary() });
   }
   if (p === '/relay/checkin/run' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/run'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/run'));
     const rawb = await bodyOf(req);
     let b = null;
     try { b = JSON.parse(rawb); } catch (e) {}
@@ -2766,22 +2766,22 @@ async function handle(req, res) {
     return json(res, 202, { ok: true, started: true, summary: checkin.summary() });
   }
   if (p === '/relay/mint-main' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/mint-main'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/mint-main'));
     const r = await mintMainToken();
     return json(res, r && r.ok ? 200 : 502, { ok: !!(r && r.ok), result: r, main: lastGoodUser ? { email: lastGoodUser.email, expiresAtMs: userOAuth && userOAuth.expiresAtMs } : null });
   }
   if (p === '/relay/checkin/report' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/report'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/checkin/report'));
     return json(res, 200, { ok: true, report: checkin.report(url.searchParams.get('limit')) });
   }
 
   // ---- JALUR KONVERSI type-2 -> type-1 (kendali owner) ----
   if (p === '/relay/convert' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
     return json(res, 200, { ok: true, convert: convertLedger.summary(), gate: creditGate().decision() });
   }
   if (p === '/relay/convert' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/convert'));
     const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
     const led = creditService.ledger();
     const accounts = Object.entries(led.accounts || {});
@@ -2801,11 +2801,11 @@ async function handle(req, res) {
 
   // ---- LAPIS GERBANG: ringkasan gate untuk operator ----
   if (p === '/relay/security' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/security'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/security'));
     return json(res, 200, Object.assign({ ok: true }, securitySnapshot()));
   }
   if (p === '/relay/gate' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/gate'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/gate'));
     const g = creditGate();
     return json(res, 200, { ok: true, gate: g.decision(), tokenPlanCredit: g.tokenPlanCredit(), creditType1: await g.creditDetails(1, 1, 5), creditType2: await g.creditDetails(2, 1, 5) });
   }
@@ -2813,7 +2813,7 @@ async function handle(req, res) {
   // ---- BYOK: permukaan provider relay (seperti BYOK resmi MiniMax) ----
   if (p === '/relay/status' && req.method === 'GET') {
     // AUDIT 2026-12-05: bocorkan mode/seed/rules internals relay.
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/status'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/status'));
     const seed = await m4Seed();
     const rl = rules.get();
     const st = activator.status();
@@ -2836,12 +2836,12 @@ async function handle(req, res) {
     });
   }
   if (p === '/relay/api-mode' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/api-mode'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/api-mode'));
     const mode = await resolveApiMode(() => apiModeAccount(), { force: true });
     return json(res, 200, Object.assign({ ok: true, enabled: true }, apiModeStatus(mode)));
   }
   if (p === '/relay/models' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/models'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/models'));
     const st = activator.status();
     const rl = rules.get();
     return json(res, 200, {
@@ -2854,7 +2854,7 @@ async function handle(req, res) {
     });
   }
   if (p === '/relay/byok/verify' && req.method === 'POST') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/byok/verify'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/byok/verify'));
     const checks = [];
     for (const m of ['MiniMax-M3.1-Flash', 'MiniMax-M4']) {
       const t0 = Date.now();
@@ -2875,7 +2875,7 @@ async function handle(req, res) {
   // ---- HARDENING 2026-12-05 (hasil pen-test): jalur yang menghabiskan kredit WAJIB
   // API key relay atau cookie sesi relay. Tanpa ini siapa pun di internet memakai
   // kredit pool milik owner (open proxy). Web shell tetap jalan: cookie sesi.
-  if ((p === '/v1/messages' || p === '/v1/chat/completions' || p === '/m4/messages' || p === '/m4/chat/completions' || p.indexOf('/api/agent/') === 0) && !hasKey(req, url)) {
+  if ((p === '/v1/messages' || p === '/v1/chat/completions' || p === '/m4/messages' || p === '/m4/chat/completions' || p.indexOf('/api/agent/') === 0) && !openOk(req, url)) {
     return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
   }
 
@@ -3072,7 +3072,7 @@ async function handle(req, res) {
       // juga memanggil endpoint ini -> 401 bikin console error + panel kredit
       // gagal (bisa memunculkan banner 'insufficient balance'). Jadi tanpa API
       // key -> payload NOL (200), tanpa api_key dan tanpa saldo asli.
-      if (!hasKey(req, url)) {
+      if (!openOk(req, url)) {
         return json(res, 200, { total_credits: 0, used_credits: 0, remaining_credits: 0, api_key: '', balance_breakdown: { total_balance: 0, buckets: [] }, token_plan_credit_fallback_enabled: true, enable_credit_first_for_high_cost: false, base_resp: { status_code: 0, status_msg: 'success' } });
       }
       const g = creditGate();
@@ -3080,7 +3080,7 @@ async function handle(req, res) {
     }
     if (gp === '/minimax-cloud/api/v1/credit/details' && req.method === 'GET') {
       // Tanpa API key -> ledger kosong (200), bukan 401 (browser app memanggil ini).
-      if (!hasKey(req, url)) {
+      if (!openOk(req, url)) {
         return json(res, 200, { details: [], base_resp: { status_code: 0, status_msg: 'success' }, relay_gate: { anonymous: true } });
       }
       const g = creditGate();
