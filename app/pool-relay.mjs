@@ -1465,6 +1465,13 @@ function hasKey(req, url) {
   if (authMod.isAuthorized(req, API_KEY, url)) return true;
   return validSession(sessionFromReq(req));
 }
+// Mode terbuka (keputusan owner 2026-12-11): permukaan trafik/read terbuka tanpa API key.
+// Gate kontrol/mutasi (pasang kredensial owner, seed M-Plan, scan/convert kredit) TETAP tertutup.
+function openOk(req, url) {
+  if (OPEN_ACCESS) return true;
+  return hasKey(req, url);
+}
+
 function authorized(req, url) {
   // MODE TERBUKA (keputusan owner): semua path diloloskan tanpa API key.
   if (OPEN_ACCESS) return true;
@@ -2328,7 +2335,7 @@ async function handle(req, res) {
 
   if (p === '/health') {
     // Minimal untuk publik; detail pool hanya bila terotorisasi.
-    if (!hasKey(req, url)) {
+    if (!openOk(req, url)) {
       return json(res, 200, {
         // PUBLIK: hanya status minimal. Jangan bocorkan email owner, status
         // pin, atau komposisi pool ke anonim (kebocoran secret = temuan kritis).
@@ -2413,7 +2420,7 @@ async function handle(req, res) {
   // POST /owner/device/start   -> mulai device-flow (owner setujui di browser)
   // POST /owner/device/poll    -> tukar device_code -> token pair + pasang
   if (p === '/owner/status' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/status'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/status'));
     const oc = await ownerAccountCred();
     const rank = poolRank() || [];
     const ac = await appCred();
@@ -2466,7 +2473,7 @@ async function handle(req, res) {
   // GET  /pool/ranking        -> ringkasan angka pool (tanpa email mentah)
   // POST /pool/ranking/refresh -> paksa pindai ulang (limit=N untuk uji cepat)
   if (p === '/pool/ranking' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /pool/ranking'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /pool/ranking'));
     const ps = poolSummary();
     const rk = rankingService ? rankingService.status() : null;
     return json(res, 200, Object.assign({ ok: true }, ps, { ranking: rk }));
@@ -2484,7 +2491,7 @@ async function handle(req, res) {
   // Bukti kebocoran (live, 2026-12-10): tanpa key /v1/models & /models balas 200
   // berisi daftar model, padahal /v1/messages & /v1/chat/completions sudah 401.
   if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
-    if (!hasKey(req, url)) {
+    if (!openOk(req, url)) {
       return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk daftar model'));
     }
     const now = Math.floor(Date.now() / 1000);
@@ -2537,7 +2544,7 @@ async function handle(req, res) {
   // ---- status aktivasi M-Plan (server sendiri) ----
   if (p === '/m4/status' && req.method === 'GET') {
     // AUDIT 2026-12-05: bocorkan state entitlemen/pin -> butuh API key.
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/status'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/status'));
     const st = activator.status();
     return json(res, 200, {
       activated: st.activated,
@@ -2584,9 +2591,9 @@ async function handle(req, res) {
     return json(res, 200, { seeded: !!(s && s.accessToken), email: s ? mask(s.email) : null, gid: !!(s && s.gid) });
   }
   if (p === '/m4/models' && req.method === 'GET') {
-    if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/models'));
+    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/models'));
     // FAIL-CLOSED: sama seperti /v1/models -> tanpa key ditolak.
-    if (!hasKey(req, url)) {
+    if (!openOk(req, url)) {
       return json(res, 401, errBody(p, 'authentication_error', 'API key relay atau cookie sesi wajib untuk jalur ini'));
     }
     const now = Math.floor(Date.now() / 1000);
@@ -2602,7 +2609,7 @@ async function handle(req, res) {
 
   // ---- ATURAN PEMAKAIAN M4 (rule engine) ----
   if (p === '/m4/rules' && (req.method === 'GET' || req.method === 'POST')) {
-    if (req.method === 'GET' && !hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules'));
+    if (req.method === 'GET' && !openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /m4/rules'));
     if (req.method === 'POST') {
       if (!hasKey(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk mengubah /m4/rules'));
       const rawb = await bodyOf(req); let b = null; try { b = JSON.parse(rawb); } catch (e) {}
