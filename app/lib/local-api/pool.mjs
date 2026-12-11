@@ -12,6 +12,8 @@ import crypto from 'node:crypto';
 import { loginWithPassword, refreshAccessToken } from '../oauth.mjs';
 
 export const TOKENS_FILE = 'pool-tokens.json';
+// MODE PENDING-TOKEN: saat aktif, akun tanpa token tidak pernah di-log ulang.
+export const NO_LOGIN = String(process.env.POOL_RELAY_NO_LOGIN || '') === '1';
 export const EXHAUSTED_FILE = 'exhausted-accounts.json';
 export const RANKING_FILE = 'credit-ranking.json';
 
@@ -99,6 +101,10 @@ async function tokenFor(dir, acc, tokens) {
   }
   // Tanpa password ledger tidak bisa login ulang -> token yang ada dipakai apa adanya.
   if (!acc || !acc.password) return rec.accessToken || '';
+  // MODE PENDING-TOKEN (keputusan owner 2026-12-11): akun tanpa token TIDAK
+  // di-log ulang. Akun dianggap pending-token, dilewati, dan otomatis dipakai
+  // begitu tokennya muncul di pool-tokens.json (sinkron laptop -> volume).
+  if (NO_LOGIN) return rec.accessToken || '';
   const r = await loginWithPassword(acc.email, acc.password);
   if (!r || !r.ok || !r.accessToken) throw new Error('login pool gagal: ' + String(r && r.msg).slice(0, 80));
   tokens[acc.email] = { accessToken: r.accessToken, refreshToken: r.refreshToken || '', expiresAtMs: r.expiresAtMs, at: Date.now() };
@@ -148,6 +154,11 @@ export async function poolCredential(dir, opts = {}) {
     let token = '';
     try { token = await tokenFor(dir, acc || { email: email }, tokens); }
     catch (e) { if (log) log('pool ' + email.slice(0, 4) + ' login gagal, dilewati'); continue; }
+    // Akun tanpa token (pending-token) HARUS dilewati, bukan menggagalkan request.
+    if (!token) {
+      if (log) log('pool ' + email.slice(0, 4) + ' pending-token (tanpa token, tidak di-log ulang) -> dilewati');
+      continue;
+    }
     if (log) log('pakai akun pool ' + email.slice(0, 4) + '***@' + email.split('@')[1] + ' (kredit type2 ' + credit + ')');
     return { email, token, credit };
   }

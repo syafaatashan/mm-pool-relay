@@ -956,6 +956,10 @@ export async function handleAppProxy(req, res, url, ctx) {
   const out = pickHeaders(upstream);
   // Diagnostik: akun mana yang melayani request (email disensor).
   out['x-relay-account'] = acctLabel(usedCred && usedCred.email);
+  // Identitas payer/owner relay (keputusan owner 2026-12-11): kiflyr@gmail.com.
+  // Request tetap dilayani token pool; header ini hanya menandai identitas relay.
+  out['x-relay-payer'] = String(process.env.POOL_RELAY_OWNER_EMAIL || 'kiflyr@gmail.com');
+  out['x-relay-lane'] = 'pool';
   if (softSpec) {
     let body = null;
     let good = false;

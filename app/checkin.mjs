@@ -207,6 +207,9 @@ export function createCheckinService(opts) {
       try { c = await om.refreshAccessToken(rec.refreshToken); } catch (e) { c = null; }
     }
     if (!c || !c.accessToken) {
+      // MODE PENDING-TOKEN (keputusan owner 2026-12-11): jangan log ulang akun.
+      // Akun tanpa token tetap pending dan otomatis dipakai begitu token muncul.
+      if (String(process.env.POOL_RELAY_NO_LOGIN || '') === '1') return null;
       const pw = (await loadAccounts()).get(email);
       if (pw && om.loginWithPassword) {
         try {

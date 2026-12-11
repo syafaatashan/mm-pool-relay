@@ -105,14 +105,14 @@ async function seedBatches(ct) {
 // Override env dipakai untuk instance uji (mis. devtest) tanpa menyentuh key asli.
 const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
 
-// ---------- FAIL-CLOSED (mode terbuka DIHAPUS) ----------
-// 2026-12-10: mode terbuka (POOL_RELAY_OPEN=1) dihapus permanen. Relay ini
-// menghadap internet publik; dengan mode terbuka, surface app (proxy ke
-// agent.minimax.io) bisa dipakai siapa saja memakai kredensial pool owner
-// = open proxy + pengurasan kredit pool. Env POOL_RELAY_OPEN tidak lagi
-// berpengaruh: gate kunci WAJIB untuk semua path non-publik.
-// Rate limit per-IP + anti-CSRF (Origin) + header keamanan tetap aktif.
-const AUTH_REQUIRED = true;
+// ---------- MODE TERBUKA (keputusan owner 2026-12-11 20:38) ----------
+// Owner memutuskan relay TERBUKA PENUH: tanpa API key, tanpa rate limit,
+// tanpa kuota harian. Env POOL_RELAY_OPEN=1 mengaktifkan mode ini.
+// RISIKO (dicatat, bukan diubah): endpoint publik membiayai 1.900 akun owner,
+// jadi penyalahunaan pihak ketiga dan flagging akun adalah kemungkinan nyata.
+// Mode tertutup tetap tersedia: POOL_RELAY_OPEN=0 -> gate API key WAJIB.
+const OPEN_ACCESS = String(process.env.POOL_RELAY_OPEN || '') === '1';
+const AUTH_REQUIRED = !OPEN_ACCESS;
 
 // ---------- Sesi browser (cookie httpOnly) ----------
 // Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
@@ -196,6 +196,8 @@ function rateBucket(req, p) {
   return UPSTREAM_RE.test(p) ? 'poll' : 'static';
 }
 function rateLimited(req, p) {
+  // Mode terbuka (keputusan owner): tanpa rate limit.
+  if (OPEN_ACCESS) return false;
   const bucket = rateBucket(req, p);
   if (!bucket) return false;
   const ip = clientIp(req);
@@ -1464,7 +1466,9 @@ function hasKey(req, url) {
   return validSession(sessionFromReq(req));
 }
 function authorized(req, url) {
-  // FAIL-CLOSED: tanpa API key pool atau cookie sesi valid -> TOLAK SEMUA.
+  // MODE TERBUKA (keputusan owner): semua path diloloskan tanpa API key.
+  if (OPEN_ACCESS) return true;
+  // FAIL-CLOSED (mode tertutup): tanpa API key pool atau cookie sesi valid -> TOLAK SEMUA.
   // (a) API key tidak terpasang -> tolak semua, jangan jadi open proxy.
   // (b) bypass global mode terbuka dihapus 2026-12-10 -> tidak ada jalur lagi.
   // Dulu: 'if (!API_KEY) return true' -> relay jadi open proxy begitu api-key.txt hilang.
@@ -2370,7 +2374,7 @@ async function handle(req, res) {
   // Status: akun pool yang dipakai app-proxy + sisa kreditnya (disamarkan).
   if (p === '/app-status') {
     // HARDENING: detail status hanya untuk terotorisasi; anonim dapat ringkasan minimal.
-    if (!hasKey(req, url)) return json(res, 200, { ok: true, service: 'pool-relay', authRequired: AUTH_REQUIRED });
+    if (!OPEN_ACCESS && !hasKey(req, url)) return json(res, 200, { ok: true, service: 'pool-relay', authRequired: AUTH_REQUIRED });
     const a = await appCred();
     const ident = await appIdentityInfo();
     const left = a ? await liveCredit(a.email, a.token) : null;
@@ -2378,6 +2382,8 @@ async function handle(req, res) {
     const ps = poolSummary();
     return json(res, 200, {
       lane: 'pool',
+      payer: OWNER_EMAIL,
+      payerRole: 'owner-identity',
       uiIdentity: ident.name || 'MiniMax504995',
       uiIdentityLocked: true,
       appAccount: a ? (String(a.email).toLowerCase() === OWNER_EMAIL
