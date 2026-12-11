@@ -20,6 +20,12 @@ log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 log "seed state dari /etc/mm"
 node /app/state-seed.mjs /etc/mm "$STATE" || log "WARN seed state gagal (lanjut)"
 
+# Token admin endpoint kendali: batasi izin di volume. Isi tidak pernah dicetak.
+if [ -f "$STATE/admin-token" ]; then
+  chmod 600 "$STATE/admin-token" 2>/dev/null || true
+  log "token admin terpasang di state (nama file saja, isi tidak dicetak)"
+fi
+
 # 2) kredensial tunnel untuk named tunnel
 if [ -f "$STATE/tunnel-credentials.json" ]; then
   cp -f "$STATE/tunnel-credentials.json" /app/tunnel-credentials.json

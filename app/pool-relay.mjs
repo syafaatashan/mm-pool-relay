@@ -114,6 +114,70 @@ const API_KEY = process.env.POOL_RELAY_API_KEY || authMod.readApiKey(DIR) || '';
 const OPEN_ACCESS = String(process.env.POOL_RELAY_OPEN || '') === '1';
 const AUTH_REQUIRED = !OPEN_ACCESS;
 
+// ---------- TOKEN ADMIN: KUNCI ENDPOINT KENDALI ----------
+// Keputusan Bunny (2026-12-11 20:57): open access TETAP untuk endpoint LLM dan
+// status, TAPI endpoint kendali identitas owner + kredit relay harus terkunci.
+// Alasannya: /owner/credential dan /owner/device/* = jalur takeover identitas
+// owner; /m4/seed dan /relay/credits/* = menyuntik / mentransfer kredit.
+// Ini BUKAN "akses pool terbuka", jadi dipisah dari gate trafik.
+// Token disimpan di volume persisten relay-state (/app/state/admin-token),
+// diisi runtime dari runtimeFile /etc/mm/admin-token.gz lewat state-seed.mjs.
+// NILAI TOKEN TIDAK PERNAH DICETAK: yang boleh direkam hanya panjang +
+// fingerprint 8 hex.
+const ADMIN_TOKEN_FILE = path.join(DIR, 'admin-token');
+function readAdminToken() {
+  try { return String(fs.readFileSync(ADMIN_TOKEN_FILE, 'utf8')).trim(); } catch (e) { return ''; }
+}
+const ADMIN_TOKEN = readAdminToken();
+const ADMIN_FP8 = ADMIN_TOKEN ? crypto.createHash('sha256').update(ADMIN_TOKEN).digest('hex').slice(0, 8) : '';
+
+// Path yang WAJIB punya token admin.
+// Minimum (keputusan Bunny): /owner/credential, /owner/device/*, /m4/seed,
+// /relay/credits/*.
+// Tambahan (alasan di laporan): endpoint kendali lain yang bisa mengubah
+// identitas / kredit / posture keamanan relay juga dikunci, supaya tidak ada
+// jalan samping yang melewati daftar minimum.
+const ADMIN_EXACT = new Set([
+  '/owner/credential',       // pasang kredensial owner -> takeover identitas
+  '/m4/seed',                // suntik akun M-Plan ke relay
+  '/m4/verify',              // verifikasi + pin akun M-Plan
+  '/m4/fleet',               // rotasi fleet M-Plan
+  '/m4/budget',              // batas/budget kredit relay
+  '/m4/convert/owner',       // pledge kredit type-2 -> type-1
+  '/pool/ranking/refresh',   // paksa pindai 1.900 akun (memakai kuota)
+  '/relay/credits',          // ledger kredit pool
+  '/relay/credits/scan',     // pindai + pledge kredit
+  '/relay/credits/convert',  // konversi type-2 -> type-1
+  '/relay/checkin/run',      // jalankan check-in atas nama akun owner
+  '/relay/convert',          // konversi kredit
+  '/relay/mint-main',        // buat sesi utama owner
+  '/relay/security',         // ubah posture keamanan relay
+  '/relay/gate',             // ubah mode gate relay
+  '/relay/api-mode',         // ubah mode API relay
+]);
+const ADMIN_PREFIX = ['/owner/device/', '/relay/credits/', '/m4/usage/', '/m4/rules'];
+function isAdminPath(p) {
+  const s = String(p || '');
+  if (ADMIN_EXACT.has(s)) return true;
+  for (const pre of ADMIN_PREFIX) if (s.startsWith(pre)) return true;
+  return false;
+}
+// Fail-closed: kalau token tidak terpasang, endpoint kendali TUTUP untuk semua.
+function adminOk(req) {
+  if (!ADMIN_TOKEN) return false;
+  const h = (req && req.headers) || {};
+  const cands = [];
+  if (h['x-relay-admin']) cands.push(String(h['x-relay-admin']));
+  const auth = String(h.authorization || '');
+  if (/^bearer\s+/i.test(auth)) cands.push(auth.replace(/^bearer\s+/i, '').trim());
+  for (const c of cands) {
+    const a = Buffer.from(String(c));
+    const b = Buffer.from(ADMIN_TOKEN);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  return false;
+}
+
 // ---------- Sesi browser (cookie httpOnly) ----------
 // Alasannya: shell app asli (/ -> agent.minimax.io) dimuat browser, jadi butuh
 // kredensial. Supaya tidak jadi OPEN PROXY, shell hanya dilepas kalau pengunjung
@@ -1410,7 +1474,7 @@ function cors(res) {
   // CORS ketat: TIDAK pakai wildcard. Tanpa header Origin (CLI/klien API) -> tidak ada ACAO,
   // jadi tidak ada situs mana pun yang bisa membaca respons dari browser.
   // Header app desktop (x-device-id/yy/x-signature) WAJIB diizinkan.
-  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-api-key, authorization, x-device-id, x-producer-type, x-timestamp, x-signature, yy, unix, token, accept, anthropic-version, openai-beta, x-requested-with');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-api-key, x-relay-admin, authorization, x-device-id, x-producer-type, x-timestamp, x-signature, yy, unix, token, accept, anthropic-version, openai-beta, x-requested-with');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Max-Age', '600');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -2333,6 +2397,14 @@ async function handle(req, res) {
     }
   }
 
+  // Gate token admin (keputusan Bunny 2026-12-11 20:57): endpoint kendali
+  // identitas owner + kredit relay WAJIB token admin, mesmo saat mode terbuka.
+  // Endpoint LLM (/v1/*, /m4/messages, /api/agent/*) dan status tetap terbuka.
+  if (isAdminPath(p) && !adminOk(req)) {
+    log('401 endpoint kendali ditolak (tanpa token admin): ' + p);
+    return json(res, 401, errBody(p, 'authentication_error', 'endpoint kendali butuh token admin (header x-relay-admin)'));
+  }
+
   if (p === '/health') {
     // Minimal untuk publik; detail pool hanya bila terotorisasi.
     if (!openOk(req, url)) {
@@ -2687,9 +2759,9 @@ async function handle(req, res) {
         } else {
           try {
             const k2 = fs.readFileSync(path.join(os.homedir(), '.minimax-code-rotate', 'api-key.txt'), 'utf8').trim();
-            const sr = await fetch('http://127.0.0.1:' + PORT + '/m4/seed', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': k2 }, body: JSON.stringify({ email: b.email, accessToken: b.accessToken, refreshToken: b.refreshToken || '', expiresAtMs: Number(b.expiresAtMs || 0), gid: b.gid || '' }) });
+            const sr = await fetch('http://127.0.0.1:' + PORT + '/m4/seed', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': k2, 'x-relay-admin': ADMIN_TOKEN }, body: JSON.stringify({ email: b.email, accessToken: b.accessToken, refreshToken: b.refreshToken || '', expiresAtMs: Number(b.expiresAtMs || 0), gid: b.gid || '' }) });
             seeded = { status: sr.status, body: (await sr.text()).slice(0, 160) };
-            const vr = await fetch('http://127.0.0.1:' + PORT + '/m4/verify', { method: 'POST', headers: { 'x-api-key': localApiKey() } });
+            const vr = await fetch('http://127.0.0.1:' + PORT + '/m4/verify', { method: 'POST', headers: { 'x-api-key': localApiKey(), 'x-relay-admin': ADMIN_TOKEN } });
             verified = { status: vr.status, body: (await vr.text()).slice(0, 200) };
             const lr = await fetch('http://127.0.0.1:' + PORT + '/m4/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ max_tokens: 256, messages: [{ role: 'user', content: 'Balas satu kata: ok.' }] }) });
             liveTest = { status: lr.status, body: (await lr.text()).slice(0, 300) };
@@ -3159,6 +3231,7 @@ server.on('upgrade', async (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   log('pool-relay listen di http://' + HOST + ':' + PORT);
+  log('gate kendali: ' + (ADMIN_TOKEN ? 'token admin aktif (len=' + ADMIN_TOKEN.length + ' fp8=' + ADMIN_FP8 + ')' : 'TIDAK ADA TOKEN -> endpoint kendali fail-closed (TUTUP)'));
   // Pemindai ranking pool: menulis credit-ranking.json + exhausted-accounts.json
   // ke state dir (volume persisten) -> /health melaporkan pool sungguhan.
   try { rankingService.start(); } catch (e) { log('WARN ranking service: ' + String((e && e.message) || e)); }

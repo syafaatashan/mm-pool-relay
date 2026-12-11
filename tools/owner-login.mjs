@@ -42,6 +42,20 @@ function readKey() {
   return '';
 }
 
+// Token admin endpoint kendali (keputusan Bunny 2026-12-11 20:57).
+// /owner/credential dikunci token admin; nilainya tidak pernah dicetak.
+// Sumber: env POOL_RELAY_ADMIN_TOKEN atau secrets/admin-token.txt.
+function readAdminToken() {
+  const fromEnv = String(process.env.POOL_RELAY_ADMIN_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const p = path.join(HERE, '..', 'secrets', 'admin-token.txt');
+    const t = fs.readFileSync(p, 'utf8').trim();
+    if (/^[A-Za-z0-9_-]{16,}$/.test(t)) return t;
+  } catch (e) { }
+  return '';
+}
+
 async function main() {
   const key = readKey();
   if (!key) {
@@ -99,9 +113,15 @@ async function main() {
   console.log('[ok] token diterima (tidak dicetak).');
 
   console.log('== pasang ke relay ==');
+  const admin = readAdminToken();
+  if (!admin) {
+    console.error('[x] token admin tidak ditemukan (env POOL_RELAY_ADMIN_TOKEN atau secrets/admin-token.txt).');
+    console.error('    Endpoint /owner/credential dikunci token admin sejak 2026-12-11.');
+    process.exit(2);
+  }
   const res = await fetch(RELAY + '/owner/credential', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': key },
+    headers: { 'content-type': 'application/json', 'x-api-key': key, 'x-relay-admin': admin },
     body: JSON.stringify({
       email: 'kiflyr@gmail.com',
       accessToken: token.access_token,

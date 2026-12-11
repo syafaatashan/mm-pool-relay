@@ -282,6 +282,27 @@ Starter $10 (310001) - Go $22 (320001) - Explore $55 - Build $132 - Scale $200.
 Team Plan $10-$132 **tidak** menyertakan M4 (hanya M3.1-Flash). Tidak ada kartu trial.
 Rincian lengkap: `logs/JALUR-M4-AKTIVASI.md`.
 
+## Gate token admin (keputusan Bunny 2026-12-11 20:57)
+
+Mode terbuka (`POOL_RELAY_OPEN=1`) membuka endpoint **LLM dan status** tanpa API key
+(permintaan owner). Endpoint **kendali** - yang bisa mengubah identitas owner, kredit,
+atau posture keamanan relay - dikunci dengan *token admin* terpisah:
+
+| Path | Kenapa dikunci |
+|---|---|
+| `POST /owner/credential`, `POST /owner/device/*` | pasang/segarkan kredensial owner -> takeover identitas owner |
+| `GET/POST /m4/seed`, `POST /m4/verify`, `POST /m4/fleet` | suntik / pin akun M-Plan |
+| `GET/POST /relay/credits*` | baca ledger, pindai, pledge, konversi kredit |
+| `POST /pool/ranking/refresh` | paksa pindai 1.900 akun (memakai kuota) |
+| `POST /relay/checkin/run`, `POST /relay/convert`, `POST /relay/mint-main` | check-in / konversi kredit / sesi utama owner |
+| `POST /relay/security`, `/relay/gate`, `/relay/api-mode`, `/m4/rules*`, `/m4/budget`, `/m4/convert/owner`, `/m4/usage*` | ubah posture / budget / aturan relay |
+
+- Token dibaca dari **volume persisten** `relay-state` -> `/app/state/admin-token`,
+  diisi runtime dari runtimeFile `/etc/mm/admin-token.gz` (sumber: `secrets/admin-token.txt`, di-gitignore).
+- Kirim lewat header `x-relay-admin: <token>` (atau `Authorization: Bearer <token>`).
+- **Fail-closed**: kalau token tidak terpasang, semua endpoint kendali balas 401.
+- Nilai token tidak pernah masuk log/artifak/laporan - yang direkam hanya panjang + fingerprint 8 hex.
+
 ## Variabel lingkungan
 
 | Variabel | Default | Arti |
@@ -289,7 +310,7 @@ Rincian lengkap: `logs/JALUR-M4-AKTIVASI.md`.
 | `POOL_RELAY_PORT` | `20260` | port relay |
 | `POOL_RELAY_HOST` | `127.0.0.1` | bind address |
 | `POOL_RELAY_API_KEY` | dari `api-key.txt` | key klien relay |
-| `POOL_RELAY_OPEN` | `0` (Dockerfile) | dihapus 2026-12-10 - gate API key selalu aktif (fail-closed) |
+| `POOL_RELAY_OPEN` | `0` (Dockerfile) | `1` = mode terbuka: endpoint LLM + status tanpa API key; endpoint kendali tetap dikunci token admin |
 | `POOL_RELAY_MIN_CREDIT` | `20` | minimum kredit akun pool |
 | `POOL_RELAY_TURN_TIMEOUT_MS` | `150000` | batas total satu turn agent |
 | `POOL_RELAY_TURN_IDLE_MS` | `45000` | batas hening stream |
