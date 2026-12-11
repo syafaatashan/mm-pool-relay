@@ -138,6 +138,7 @@ const ADMIN_FP8 = ADMIN_TOKEN ? crypto.createHash('sha256').update(ADMIN_TOKEN).
 // identitas / kredit / posture keamanan relay juga dikunci, supaya tidak ada
 // jalan samping yang melewati daftar minimum.
 const ADMIN_EXACT = new Set([
+  '/owner/status',           // status kredensial owner -> hanya admin
   '/owner/credential',       // pasang kredensial owner -> takeover identitas
   '/m4/seed',                // suntik akun M-Plan ke relay
   '/m4/verify',              // verifikasi + pin akun M-Plan
@@ -2456,19 +2457,35 @@ async function handle(req, res) {
     if (!OPEN_ACCESS && !hasKey(req, url)) return json(res, 200, { ok: true, service: 'pool-relay', authRequired: AUTH_REQUIRED });
     const a = await appCred();
     const ident = await appIdentityInfo();
-    const left = a ? await liveCredit(a.email, a.token) : null;
     const rank = poolRank() || [];
     const ps = poolSummary();
+    // PAYER request LLM = KREDIT POOL CODE (koreksi owner 2026-12-11 22:28).
+    // Akun OWNER tidak pernah jadi payer: rotasi LLM tetap pool (exclude OWNER_EMAIL).
+    let payerAccount = null;
+    let payerCredit = null;
+    try {
+      const pp = await poolCred({ rotate: false });
+      if (pp && String(pp.email || '').toLowerCase() !== OWNER_EMAIL) {
+        payerAccount = String(pp.email).slice(0, 4) + '***@' + String(pp.email).split('@')[1];
+        payerCredit = await liveCredit(pp.email, pp.token);
+      }
+    } catch (e) { /* payer tidak terbaca -> null, jangan gagalkan status */ }
+    const ownerInstalled = !!a && String(a.email).toLowerCase() === OWNER_EMAIL;
     return json(res, 200, {
       lane: 'pool',
-      payer: OWNER_EMAIL,
-      payerRole: 'owner-identity',
-      uiIdentity: ident.name || 'MiniMax504995',
+      payer: 'pool',
+      payerRole: 'pool-credit',
+      payerSource: 'pool-credit',
+      payerAccount: payerAccount,
+      payerCredit: payerCredit,
+      ownerExcludedFromPayer: true,
+      uiIdentity: ownerInstalled ? OWNER_EMAIL : (ident.name || 'MiniMax504995'),
+      uiIdentityName: ident.name || '',
       uiIdentityLocked: true,
-      appAccount: a ? (String(a.email).toLowerCase() === OWNER_EMAIL
-        ? mask(a.email)
-        : String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1]) : null,
-      appRemainingCredit: left,
+      appAccount: ownerInstalled ? OWNER_EMAIL
+        : (a ? (String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1]) : null),
+      appRemainingCredit: payerCredit,
+      appCreditSource: 'pool-credit',
       switchWhenBelow: APP_MIN_CREDIT,
       poolAccounts: ps.poolAccounts,
       poolLedgerAccounts: ps.poolLedgerAccounts,
@@ -2492,7 +2509,8 @@ async function handle(req, res) {
   // POST /owner/device/start   -> mulai device-flow (owner setujui di browser)
   // POST /owner/device/poll    -> tukar device_code -> token pair + pasang
   if (p === '/owner/status' && req.method === 'GET') {
-    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/status'));
+    // KENDALI: hanya token admin. openOk() lama membocorkan status owner ke anonim.
+    if (!adminOk(req)) return json(res, 401, errBody(p, 'authentication_error', 'token admin relay wajib untuk /owner/status'));
     const oc = await ownerAccountCred();
     const rank = poolRank() || [];
     const ac = await appCred();
@@ -2531,12 +2549,12 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, ownerEmail: mask(rec.email), ownerPinned: true, expiresAtMs: rec.expiresAtMs, hasRefresh: !!rec.refreshToken });
   }
   if (p === '/owner/device/start' && req.method === 'POST') {
-    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/start'));
+    if (!adminOk(req)) return json(res, 401, errBody(p, 'authentication_error', 'token admin relay wajib untuk /owner/device/start'));
     const r = await ownerDeviceStart();
     return json(res, r.ok ? 200 : 502, r);
   }
   if (p === '/owner/device/poll' && req.method === 'POST') {
-    if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /owner/device/poll'));
+    if (!adminOk(req)) return json(res, 401, errBody(p, 'authentication_error', 'token admin relay wajib untuk /owner/device/poll'));
     const r = await ownerDevicePoll();
     return json(res, r.ok ? 200 : 202, r);
   }
