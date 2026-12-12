@@ -27,11 +27,27 @@ export function createGate(opts) {
   const CREDITS = path.join(dir, 'm4-credits.json');
   const BATCHES = path.join(dir, 'm4-credit-batches.json');
   const CONVERT = path.join(dir, 'm4-convert.json');
+  // Sumber kebenaran tunggal kredit type-2 pool: agregat hasil pemindaian akun.
+  const RANKING = path.join(dir, 'credit-ranking.json');
 
   function readJson(f, d) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { return d; } }
   function credits() { const j = readJson(CREDITS, {}); return (j && j.accounts) ? j.accounts : {}; }
   function batches() { const j = readJson(BATCHES, {}); return (j && j.accounts) ? j.accounts : {}; }
   function r6(n) { return Math.round(Number(n || 0) * 1e6) / 1e6; }
+
+  // Pembaca agregat type-2 (aman: file hilang / rusak / tak terbaca -> 0/0/0, tanpa melempar).
+  function ranking() {
+    const j = readJson(RANKING, null);
+    if (!j || typeof j !== 'object') return { total: 0, count: 0, at: 0 };
+    const total = Number(j.total);
+    const count = Number(j.count);
+    const at = Number(j.at);
+    return {
+      total: r6(Number.isFinite(total) ? total : 0),
+      count: Number.isFinite(count) ? count : 0,
+      at: Number.isFinite(at) ? at : 0,
+    };
+  }
 
   // ---- ledger konversi type-2 -> type-1 (dipakai relay) ----
   function convertStats() {
@@ -64,6 +80,7 @@ export function createGate(opts) {
     for (const a of Object.values(cr)) { type1 += Number(a.type1 || 0); type2 += Number(a.type2 || 0); }
     const realType1 = r6(type1);
     const converted = cv.remaining;
+    const rk = ranking();
     return {
       realType1,
       converted,
@@ -73,6 +90,10 @@ export function createGate(opts) {
       type2: r6(type2),
       used: cv.used,
       spendable: r6(realType1 + converted),
+      // Agregat type-2 pool (dipisah dari type-1 spendable; semantika spendable tidak berubah).
+      poolTotal: rk.total,
+      poolAccounts: rk.count,
+      poolAt: rk.at,
     };
   }
 
@@ -92,6 +113,8 @@ export function createGate(opts) {
       converted_used: cap.convertedUsed,
       converted_accounts: cap.convertedAccounts,
       type2_source_pool: cap.type2,
+      pool_total: cap.poolTotal,
+      pool_accounts: cap.poolAccounts,
       spendable: cap.spendable,
       upstream_minimax_type1: cap.realType1,
       note: 'type-1 = type-1 asli MiniMax + hasil konversi type-2 (ledger relay, masa berlaku ikut batch asal). type-1 asli MiniMax diekspos terpisah. M4 ASLI di sisi MiniMax tetap butuh type-1/M-Plan; selagi belum ada, M4 dilayani model tier type-2 dengan label eksplisit.',
@@ -103,16 +126,22 @@ export function createGate(opts) {
     const cap = capacity();
     const rl = rulesGet() || {};
     const cv = (rl.credit && rl.credit.conversion) || {};
+    // Total = agregat type-2 pool + type-1 asli MiniMax.
+    // JANGAN menambahkan 'converted': type-1 hasil konversi itu sendiri berasal dari
+    // type-2 pool, jadi dijumlahkan akan dobel-hitung. Nilainya tetap terlihat
+    // sebagai subset lewat converted_total / converted_used / converted_type1.
+    const totalCredits = r6(cap.poolTotal + cap.realType1);
     return {
-      total_credits: d.spendable,
+      total_credits: totalCredits,
       used_credits: cap.used,
-      remaining_credits: r6(Math.max(0, d.spendable - cap.used)),
+      remaining_credits: r6(Math.max(0, totalCredits - cap.used)),
       api_key: 'relay-managed',
       balance_breakdown: {
-        total_balance: d.spendable,
+        total_balance: totalCredits,
         buckets: [
           { credit_type: 1, source: 'minimax-type1-purchased', amount: cap.realType1, remaining: cap.realType1 },
           { credit_type: 1, source: 'relay-converted-from-type2', amount: cap.convertedTotal, remaining: cap.converted },
+          { credit_type: 2, source: 'relay-pool-aggregate', amount: cap.poolTotal, remaining: cap.poolTotal },
           { credit_type: 2, source: 'relay-source-checkin', amount: cap.type2, remaining: cap.type2 },
         ]
       },
@@ -131,6 +160,8 @@ export function createGate(opts) {
         converted_used: d.converted_used,
         converted_accounts: d.converted_accounts,
         type2_source_pool: d.type2_source_pool,
+        pool_total: d.pool_total,
+        pool_accounts: d.pool_accounts,
         spendable: d.spendable,
         upstream_minimax_type1: d.upstream_minimax_type1,
         ratio: Number(cv.ratio || 1),
@@ -189,47 +220,39 @@ export function createGate(opts) {
         for (const d of list) pushBatch(d, 'minimax-batch', mask(email));
       }
     } else {
-      for (const d of batchCache.type2) pushBatch(d, 'minimax-batch', 'seed');
-      for (const email of Object.keys(ba)) {
-        const list = Array.isArray((ba[email] || {}).type2) ? ba[email].type2 : [];
-        for (const d of list) pushBatch(d, 'minimax-batch', mask(email));
-      }
-      for (const email of Object.keys(cr)) {
-        const list = Array.isArray((cr[email] || {}).type2Rows) ? cr[email].type2Rows : [];
-        for (const d of list) pushBatch(d, 'minimax-batch', mask(email));
-      }
-      const withRows = new Set();
-      for (const email of Object.keys(cr)) {
-        const rec = cr[email] || {};
-        if (Array.isArray(rec.type2Rows) && rec.type2Rows.length) withRows.add(email);
-        else if (Array.isArray((ba[email] || {}).type2) && ba[email].type2.length) withRows.add(email);
-      }
-      for (const email of Object.keys(cr)) {
-        if (withRows.has(email)) continue;
-        const rec = cr[email] || {};
-        const v = Number(rec.type2 || 0);
-        if (v <= 0) continue;
-        rows.push({
-          granted_at_ms: Number(rec.at || 0),
-          expire_at_ms: null,
-          credit_type: 2,
-          granted_amount: String(v),
-          remaining_amount: String(v),
-          consumed_amount: '0.00',
-          source: 'relay-ledger-aggregate',
-          account: mask(email),
-        });
-      }
+      // Keputusan produk: type-2 ditampilkan sebagai SATU angka agregat pool
+      // (bukan rincian per akun). Sumber kebenaran: credit-ranking.json.
+      const rk = ranking();
+      rows.push({
+        granted_at_ms: Number(rk.at || 0),
+        expire_at_ms: null,
+        credit_type: 2,
+        granted_amount: String(rk.total),
+        remaining_amount: String(rk.total),
+        consumed_amount: '0.00',
+        source: 'relay-pool-aggregate',
+        account: 'pool',
+      });
     }
     const pn = Math.max(1, Number(pageNumber || 1));
     const ps = Math.max(1, Math.min(200, Number(pageSize || 50)));
     const start = (pn - 1) * ps;
     const page = rows.slice(start, start + ps);
+    const cap = capacity();
     return {
       details: page,
       total_count: rows.length,
       base_resp: { status_code: 0, status_msg: 'ok' },
-      relay_gate: { authority: 'pool-relay', credit_type: ct, page: pn, page_size: ps, rows_total: rows.length, converted_type1: capacity().converted }
+      relay_gate: {
+        authority: 'pool-relay',
+        credit_type: ct,
+        page: pn,
+        page_size: ps,
+        rows_total: rows.length,
+        pool_total: cap.poolTotal,
+        pool_accounts: cap.poolAccounts,
+        converted_type1: cap.converted,
+      }
     };
   }
 

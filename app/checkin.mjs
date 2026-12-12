@@ -145,6 +145,8 @@ export function createCheckinService(opts) {
   const readPool = opts.readPoolTokens || (() => ({}));
   const writePool = opts.writePoolTokens || (() => {});
   const maskEmail = opts.mask || ((e) => String(e));
+  // Budget relogin per sweep. Env kosong -> 60. Nilai rusak (NaN) -> 60 (bukan 0/mati).
+  const rawLoginBudget = Number(process.env.POOL_RELAY_CHECKIN_LOGIN_BUDGET || 60);
   const cfg = {
     enabled: String(process.env.POOL_RELAY_CHECKIN || '1') !== '0',
     intervalMs: Number(process.env.POOL_RELAY_CHECKIN_INTERVAL_MS || 15 * 60 * 1000),
@@ -152,7 +154,10 @@ export function createCheckinService(opts) {
     maxPerRun: Number(process.env.POOL_RELAY_CHECKIN_MAX_PER_RUN || 2500),
     retryBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_RETRY_MS || 60 * 60 * 1000),
     noTodayBackoffMs: Number(process.env.POOL_RELAY_CHECKIN_NOTODAY_MS || 6 * 60 * 60 * 1000),
-    delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 700)
+    delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 700),
+    // Budget relogin per sweep (bounded) -> server login tidak pernah dibanjiri.
+    // POOL_RELAY_CHECKIN_LOGIN_BUDGET=0 mematikan relogin sepenuhnya (escape hatch).
+    loginBudget: Math.max(0, Number.isFinite(rawLoginBudget) ? rawLoginBudget : 60)
   };
   // Adaptive throttle: ukur lag event-loop. Container 0,1 vCPU -> saat relay melayani
   // request user, sweep otomatis melambat supaya app tidak ikut lambat.
@@ -171,6 +176,12 @@ export function createCheckinService(opts) {
   let rows = [];
   const pendingTokens = {};
   let pendingWrites = 0;
+  // Sisa budget relogin (jumlah login SUKSES) untuk sweep berjalan (di-reset tiap run()).
+  let loginLeft = cfg.loginBudget;
+  // Jumlah percobaan login pada run berjalan -> hard cap anti-banjir server login.
+  let loginTries = 0;
+  // Cache akun terproteksi (identitas UI + seed M4) - tidak boleh di-relogin sweep.
+  let protectedCache = null;
   function load() {
     try {
       const j = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
@@ -207,19 +218,30 @@ export function createCheckinService(opts) {
       try { c = await om.refreshAccessToken(rec.refreshToken); } catch (e) { c = null; }
     }
     if (!c || !c.accessToken) {
-      // MODE PENDING-TOKEN (keputusan owner 2026-12-11): jangan log ulang akun.
-      // Akun tanpa token tetap pending dan otomatis dipakai begitu token muncul.
-      if (String(process.env.POOL_RELAY_NO_LOGIN || '') === '1') return null;
+      // RELOGIN DIBATASI BUDGET (per sweep): refresh gagal -> coba login ulang dengan
+      // password dari file akun. Budget = jumlah login SUKSES per sweep.
+      // POOL_RELAY_CHECKIN_LOGIN_BUDGET=0 mematikan relogin sepenuhnya (escape hatch).
+      // Hard cap percobaan (2x budget) -> server login tidak pernah dibanjiri request.
+      if (loginLeft <= 0) return null;
+      if (loginTries >= cfg.loginBudget * 2) return null;
+      // Akun identitas UI & seed M4 DILARANG di-relogin (refresh token single-use).
+      const prot = protectedCache || (protectedCache = protectedEmails());
+      if (prot.has(email)) return null;
+      loginTries++;
+      loginLeft--; // reservasi 1 unit lebih dulu (anti overshoot saat concurrency > 1)
+      let relogged = false;
       const pw = (await loadAccounts()).get(email);
       if (pw && om.loginWithPassword) {
         try {
           const r = await om.loginWithPassword(email, pw);
           if (r && r.ok && r.accessToken) {
             c = { accessToken: r.accessToken, refreshToken: r.refreshToken || '', expiresAtMs: r.expiresAtMs || 0 };
+            relogged = true;
             if (counters) counters.relogin++;
           }
         } catch (e) {}
       }
+      if (!relogged) loginLeft++; // login gagal -> unit budget dikembalikan
     }
     if (!c || !c.accessToken) return null;
     pendingTokens[email] = {
@@ -264,6 +286,7 @@ export function createCheckinService(opts) {
     const pool = readPool() || {};
     const accMap = await loadAccounts();
     const protectedE = protectedEmails();
+    protectedCache = protectedE;
     const emailSet = new Set(Object.keys(pool).filter((e) => pool[e] && (pool[e].accessToken || pool[e].refreshToken) && !protectedE.has(e)));
     for (const em of accMap.keys()) emailSet.add(em);
     const all = Array.from(emailSet);
@@ -284,6 +307,9 @@ export function createCheckinService(opts) {
       claimed: 0, already: 0, ready: 0, failed: 0, throttled: 0, points: 0,
       tokenDead: 0, relogin: 0, retried: 0, noToday: 0, notEligible: 0
     };
+    // Budget relogin direset tiap sweep (batas keras per run).
+    loginLeft = cfg.loginBudget;
+    loginTries = 0;
     rows = [];
     progress = { day: day, started: started, todo: todo.length, done: 0, counters: counters };
     let idx = 0;

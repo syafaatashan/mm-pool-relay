@@ -540,6 +540,92 @@ function relayStoreAdd(sid, role, content) {
   saveRelayStore();
 }
 function relayStoreGet(sid) { return relayStore[String(sid)] || []; }
+// ---------- UPLOAD LAMPIRAN (file/gambar) ----------
+// Alur terbukti 2026-12-12:
+//  1) SPA POST /minimax-cloud/api/v1/uploads/prepare -> upstream balas
+//     object_key + upload_instruction (POST multipart ke storage OSS).
+//  2) object_key terikat user-id akun PEMANGGIL (x-oss-meta-mxa-user-id).
+//     Kalau diunggah lewat akun pool, turn milik akun owner tidak bisa
+//     membacanya -> "file tidak ditemukan".
+//  3) JADI alamat upload diarahkan ke relay: relay meneruskan multipart apa
+//     adanya ke storage (signature policy tetap sah) dan MENYIMPAN byte file.
+//     Byte inilah yang di-inline ke lane LLM pool, karena lane LLM mengabaikan
+//     field 'attachments' (terbukti 2026-12-12: model bilang file tak tersedia).
+const UPLOAD_TTL_MS = Number(process.env.POOL_RELAY_UPLOAD_TTL_MS || 1800000);
+const UPLOAD_MAX_BYTES = Number(process.env.POOL_RELAY_UPLOAD_MAX_BYTES || 20 * 1024 * 1024);
+const UPLOAD_JOBS = new Map();   // upId -> { ossUrl, objectKey, at }
+const UPLOAD_FILES = new Map();  // objectKey -> { bytes, mime, name, at }
+function uploadPrune() {
+  const now = Date.now();
+  for (const [k, v] of UPLOAD_JOBS) if (now - v.at > UPLOAD_TTL_MS) UPLOAD_JOBS.delete(k);
+  for (const [k, v] of UPLOAD_FILES) if (now - v.at > UPLOAD_TTL_MS) UPLOAD_FILES.delete(k);
+}
+function registerUpload(upId, info) {
+  uploadPrune();
+  const id = String(upId || '');
+  const key = String((info && info.objectKey) || '');
+  if (!id || !key) return;
+  UPLOAD_JOBS.set(id, { ossUrl: String((info && info.ossUrl) || ''), objectKey: key, at: Date.now() });
+}
+// Parser multipart minimal: ambil part bernama "file" (bytes + tipe + nama).
+function parseMultipartFile(buf, ctype) {
+  try {
+    const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(String(ctype || ''));
+    if (!m) return null;
+    const boundary = Buffer.from('--' + String(m[1] || m[2]).trim());
+    let idx = buf.indexOf(boundary);
+    while (idx !== -1) {
+      const start = idx + boundary.length;
+      if (buf.slice(start, start + 2).toString('latin1') === '--') break;
+      const headerEnd = buf.indexOf('\r\n\r\n', start);
+      if (headerEnd === -1) break;
+      const headers = buf.slice(start, headerEnd).toString('utf8');
+      const next = buf.indexOf(boundary, headerEnd);
+      if (next === -1) break;
+      let bodyEnd = next;
+      if (buf.slice(bodyEnd - 2, bodyEnd).toString('latin1') === '\r\n') bodyEnd -= 2;
+      const nm = /name="([^"]*)"/i.exec(headers);
+      const fn = /filename="([^"]*)"/i.exec(headers);
+      const ct = /content-type:\s*([^\r\n;]+)/i.exec(headers);
+      if (fn && nm && nm[1] === 'file') {
+        return { bytes: buf.slice(headerEnd + 4, bodyEnd), mime: ct ? ct[1].trim() : 'application/octet-stream', name: fn[1] };
+      }
+      idx = next;
+    }
+  } catch (e) {}
+  return null;
+}
+// Susun content LLM dari prompt + lampiran:
+//  gambar  -> image block base64 (terbukti vision bekerja di lane pool)
+//  text/*  -> teks inline
+//  pdf     -> document block base64
+//  lain    -> hanya catatan metadata (tidak dikarang isinya)
+function buildLlmContent(prompt, atts) {
+  const blocks = [];
+  const notes = [];
+  for (const a of (atts || [])) {
+    const rec = UPLOAD_FILES.get(String((a && a.objectKey) || ''));
+    const nm = String((a && a.fileName) || 'lampiran');
+    if (!rec) {
+      notes.push('- ' + nm + ': byte tidak tersimpan di relay, ISI TIDAK bisa dibaca. Sampaikan limitation ini ke user, jangan mengarang isi file.');
+      continue;
+    }
+    const mt = String(rec.mime || (a && a.mimeType) || '');
+    if (/^image\//i.test(mt)) {
+      blocks.push({ type: 'image', source: { type: 'base64', media_type: mt, data: rec.bytes.toString('base64') } });
+      notes.push('- ' + (rec.name || nm) + ' (' + mt + ', ' + rec.bytes.length + ' byte): dilampirkan sebagai gambar.');
+    } else if (/^(text\/)/i.test(mt) || /^application\/(json|xml|csv|x-yaml|yaml|javascript|sql)$/i.test(mt)) {
+      blocks.push({ type: 'text', text: 'Isi file "' + (rec.name || nm) + '":\n' + rec.bytes.toString('utf8').slice(0, 200000) });
+    } else if (/^application\/pdf$/i.test(mt)) {
+      blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: rec.bytes.toString('base64') } });
+      notes.push('- ' + (rec.name || nm) + ' (application/pdf, ' + rec.bytes.length + ' byte): dilampirkan sebagai dokumen.');
+    } else {
+      notes.push('- ' + (rec.name || nm) + ' (' + (mt || 'tipe tidak dikenal') + ', ' + rec.bytes.length + ' byte): tipe ini tidak bisa dibaca model, JANGAN mengarang isinya.');
+    }
+  }
+  const head = notes.length ? prompt + '\n\nLampiran dari pengguna:\n' + notes.join('\n') : prompt;
+  return [{ type: 'text', text: head }].concat(blocks);
+}
 let mainCreditCache = { at: 0, rem: -1 };
 async function mainCreditRemaining() {
   if (Date.now() - mainCreditCache.at < 60000) return mainCreditCache.rem;
@@ -568,7 +654,7 @@ function glitchyText(s) {
 }
 // Fallback STREAM: kirim teks LLM sedikit demi sedikit (byte pertama cepat ->
 // Cloudflare tidak 524; jawaban panjang tidak terpotong; app render progresif).
-async function* poolAnswerStream(sid, userText) {
+async function* poolAnswerStream(sid, userText, atts) {
   const uc = await userCredFresh();
   const lines = [];
   try {
@@ -593,7 +679,10 @@ async function* poolAnswerStream(sid, userText) {
   const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna. Beri jawaban lengkap dan konkret.\n\n' + lines.slice(-16).join('\n');
   // MiniMax-M3.1-Flash + thinking adaptif: 2/2 jawaban bersih (A/B measures/fallback-quality-ab.json).
   // MiniMax-M3 + thinking disabled: 2/2 korup (token CJK/Cyrillik disisipkan).
-  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 16384, stream: true, thinking: { type: 'enabled' }, messages: [{ role: 'user', content: prompt }] };
+  // Lampiran (file/gambar) di-inline sebagai content block: lane LLM mengabaikan
+  // field 'attachments', jadi tanpa inline model tidak pernah melihat file.
+  const content = (atts && atts.length) ? buildLlmContent(prompt, atts) : prompt;
+  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 16384, stream: true, thinking: { type: 'enabled' }, messages: [{ role: 'user', content }] };
   const raw = JSON.stringify(body);
   const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
   u.searchParams.set('client', 'desktop');
@@ -717,7 +806,7 @@ async function mainOwnsSession(sid) {
   }
 }
 // Jawab pakai LLM dari akun pool (kredit type-2), konteks dari sesi akun utama.
-async function poolAnswer(sid, userText) {
+async function poolAnswer(sid, userText, atts) {
   const uc = await userCredFresh();
   const lines = [];
   try {
@@ -748,7 +837,9 @@ async function poolAnswer(sid, userText) {
   // dimatikan) -> thinking panjang menghabiskan max_tokens -> tidak ada blok 'text'
   // -> jawaban kosong -> fallback gagal. Pakai MiniMax-M3 (thinking bisa off) +
   // max_tokens 8192 -> jawaban lengkap ~33 dtk (batas CF 100 dtk).
-  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 16384, stream: false, thinking: { type: 'enabled' }, messages: [{ role: 'user', content: prompt }] };
+  // Lampiran (file/gambar) di-inline sebagai content block (lihat poolAnswerStream).
+  const content = (atts && atts.length) ? buildLlmContent(prompt, atts) : prompt;
+  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 16384, stream: false, thinking: { type: 'enabled' }, messages: [{ role: 'user', content }] };
   const raw = JSON.stringify(body);
   // Tanpa header signature: jalur LLM upstream menolak kalau ada signature palsu
   // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
@@ -1501,10 +1592,14 @@ const APP_CTX = {
   recordSession: (sid, email) => recordSession(sid, email),
   mainOwnsSession: (sid) => mainOwnsSession(sid),
   mainCreditRemaining: () => mainCreditRemaining(),
-  poolAnswer: (sid, userText) => poolAnswer(sid, userText),
-  poolAnswerStream: (sid, userText) => poolAnswerStream(sid, userText),
+  poolAnswer: (sid, userText, atts) => poolAnswer(sid, userText, atts),
+  poolAnswerStream: (sid, userText, atts) => poolAnswerStream(sid, userText, atts),
   relayStoreAdd: (sid, role, content) => relayStoreAdd(sid, role, content),
   relayStoreGet: (sid) => relayStoreGet(sid),
+  // Album upload: app-proxy mendaftarkan id -> alamat storage + object_key.
+  registerUpload: (upId, info) => registerUpload(upId, info),
+  // Kredensial owner tanpa batas sesi (dipakai endpoint giving).
+  ownerCredAny: async () => { const oc = await ownerAccountCred(); return oc ? { email: oc.email, token: oc.token } : null; },
   relaySessionIds: () => Object.keys(appSessions),
   sessionRecord: async (sid) => {
     const ow = ownerCred(sid);
@@ -1581,6 +1676,12 @@ async function bodyOf(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
   return Buffer.concat(chunks).toString('utf8');
+}
+// Body binary (multipart upload) - JANGAN dikonversi ke utf8 (file rusak).
+async function bodyBufOf(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return Buffer.concat(chunks);
 }
 // True kalau request benar-benar membawa API key pool / cookie sesi valid.
 // Dipakai untuk stadium 'terotorisasi' (mis. detail /health) - TIDAK untuk gate.
@@ -2864,11 +2965,65 @@ async function handle(req, res) {
     return json(res, 200, out);
   }
 
+  // ---- UPLOAD LAMPIRAN (proxy ke storage) ----
+  // SPA mengunggah file langsung ke storage OSS. Alamat itu sudah
+  // diarahkan ke /relay/upload/<id> oleh app-proxy (lihat uploads/prepare).
+  // Relay meneruskan multipart apa adanya ke storage (signature policy tetap
+  // sah) lalu menyimpan byte file -> bisa di-inline ke lane LLM pool.
+  if (p.indexOf('/relay/upload/') === 0 && req.method === 'POST') {
+    const upId = decodeURIComponent(p.slice('/relay/upload/'.length));
+    const job = UPLOAD_JOBS.get(upId);
+    if (!job) return json(res, 404, errBody(p, 'not_found_error', 'id upload tidak dikenal'));
+    const ctype = String(req.headers['content-type'] || '');
+    // Batas keras ukuran unggahan (cekel memory sebelum buffering).
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared && declared > UPLOAD_MAX_BYTES) {
+      return json(res, 413, errBody(p, 'invalid_request_error', 'file terlalu besar untuk relay'));
+    }
+    const raw = await bodyBufOf(req);
+    if (raw.length > UPLOAD_MAX_BYTES) {
+      return json(res, 413, errBody(p, 'invalid_request_error', 'file terlalu besar untuk relay'));
+    }
+    // Simpan byte file dulu (kalau storage gagal, isi file tetap terbaca).
+    try {
+      const f = parseMultipartFile(raw, ctype);
+      if (f && f.bytes && f.bytes.length && f.bytes.length <= UPLOAD_MAX_BYTES) {
+        UPLOAD_FILES.set(job.objectKey, { bytes: f.bytes, mime: f.mime, name: f.name, at: Date.now() });
+        uploadPrune();
+      }
+    } catch (e) {}
+    // Teruskan ke storage tujuan (signature + form fields tetap utuh).
+    try {
+      const r = await fetch(job.ossUrl, {
+        method: 'POST',
+        headers: { 'content-type': ctype },
+        body: raw,
+        signal: AbortSignal.timeout(120000),
+      });
+      const txt = await r.text().catch(() => '');
+      res.writeHead(r.status, { 'content-type': String(r.headers.get('content-type') || 'application/json') });
+      return res.end(txt);
+    } catch (e) {
+      log('WARN upload storage gagal: ' + String((e && e.message) || e).slice(0, 70));
+      return json(res, 502, errBody(p, 'api_error', 'gagal mengunggah ke storage'));
+    }
+  }
+
   // ---- KONVERSI KREDIT type-2 -> type-1 (backend) ----
   if (p === '/relay/credits' && req.method === 'GET') {
     // AUDIT 2026-12-05: membocorkan ledger kredit semua akun pool (73 akun / saldo).
     if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits'));
-    return json(res, 200, { ok: true, service: 'pool-relay credit-converter', summary: creditService.summary() });
+    return json(res, 200, {
+      ok: true,
+      service: 'pool-relay credit-converter',
+      // CATATAN sumber angka: ledger ini BUKAN sumber angka yang ditampilkan
+      // ke user. Angka di UI diambil dari credit-ranking.json (agregat pool)
+      // lewat /backend/account/token_plan_credit + /minimax-cloud/api/v1/credit/details.
+      // Supaya tidak ada dua sumber kebenaran.
+      uiSource: 'credit-ranking.json',
+      uiNote: 'Angka kredit yang ditampilkan ke user = agregat pool (credit-ranking.json) + type-1 asli MiniMax. Ledger di bawah hanya untuk konversi type-2 -> type-1.',
+      summary: creditService.summary(),
+    });
   }
   if (p === '/relay/credits/scan' && req.method === 'POST') {
     if (!openOk(req, url)) return json(res, 401, errBody(p, 'authentication_error', 'API key relay wajib untuk /relay/credits/scan'));

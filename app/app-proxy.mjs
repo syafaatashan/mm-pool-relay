@@ -232,6 +232,33 @@ async function peekStream(upstream) {
 function userContentOf(bodyBuf) {
   try { const j = JSON.parse((bodyBuf || Buffer.alloc(0)).toString('utf8')); return String(j.content || j.text || ''); } catch (e) { return ''; }
 }
+// Lampiran (file/gambar) yang ikut dalam body turn SPA.
+// Bentuk cloud: {attachments:[{meta:{attachment_type,file_name,mime_type,size_bytes},
+//                         cloud:{object_key}}]}
+// Dipakai relay untuk: (a) memastikan object_key milik akun owner,
+// (b) mengunduh byte lampiran lalu menyuntikkannya ke lane LLM pool.
+function attachmentsOf(bodyBuf) {
+  try {
+    const j = JSON.parse((bodyBuf || Buffer.alloc(0)).toString('utf8'));
+    const arr = Array.isArray(j && j.attachments) ? j.attachments : [];
+    const out = [];
+    for (const a of arr) {
+      if (!a) continue;
+      const m = a.meta || {};
+      const c = a.cloud || {};
+      const key = String(c.object_key || c.upload_id || '');
+      if (!key) continue;
+      out.push({
+        objectKey: key,
+        fileName: String(m.file_name || ''),
+        mimeType: String(m.mime_type || 'application/octet-stream'),
+        sizeBytes: Number(m.size_bytes || 0),
+        attachmentType: String(m.attachment_type || 'file')
+      });
+    }
+    return out;
+  } catch (e) { return []; }
+}
 // Balas turn sebagai SSE frame gaya MiniMax (dipakai fallback kredit pool).
 function sendPoolTurn(res, userText, answer, account) {
   const ms = Date.now();
@@ -268,7 +295,10 @@ function sendPoolTurnStream(res, userText, gen, account) {
     try {
       for await (const chunk of gen) {
         full += chunk;
-        write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx++, finish: false, finish_reason: null, timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk, content: chunk } });
+        // SPA membaca isi chunk dari agent_message_chunk.msg_content (bukan
+        // 'content') - frame upstream asli juga memakai msg_content (terbukti
+        // 2026-12-12). Dua-duanya diisi supaya render di browser tidak kosong.
+        write({ type: 6, agent_message_chunk: { msg_id: msgId, chunk_index: idx++, finish: false, finish_reason: null, timestamp: Date.now(), role: 'assistant', turn_id: turnId, query_key: qk, msg_content: chunk, content: chunk } });
       }
     } catch (e) {}
     if (!full) {
@@ -636,7 +666,13 @@ export async function handleAppProxy(req, res, url, ctx) {
     // Sesi milik akun cookies user TETAP di sana (tidak dipindah). Kalau kredit
     // type-2 akun utama habis, cloud runner MiniMax balas 50110 -> chat mati.
     // Fallback: relay menjalankan turnnya lewat LLM api key terpadu (kredit pool).
-    const isTurnPost = method === 'POST' && /\/message$/.test(url.pathname);
+    // SPA web mengirim turn lewat POST .../session/<id>/message (isi prompt)
+    // DAN POST .../session/<id>/turn-continuation (body "{}" -> lanjutkan turn
+    // yang tertunda). Keduanya harus dikenali: kalau tidak, blok FALLBACK-POOL
+    // dilewati, guard OWNER-CRED-DROP membuang kredensial owner, candidates jadi
+    // kosong -> 503 "tidak ada akun pool tersedia" (terbukti 4x di relay.log,
+    // 2026-12-12 01:30 & 12:51).
+    const isTurnPost = method === 'POST' && (/\/message$/.test(url.pathname) || /\/turn-continuation$/.test(url.pathname));
     if (isTurnPost && ownerSession && ctx.mainCreditRemaining && ctx.poolAnswer) {
       try {
         {
@@ -647,16 +683,22 @@ export async function handleAppProxy(req, res, url, ctx) {
           const poolTurn = String(process.env.POOL_RELAY_POOL_TURN || 'always').toLowerCase();
           if (poolTurn === 'always' || (rem !== null && rem !== undefined && rem < 5)) {
             const utxt = userContentOf(bodyBuf);
+            const atts = attachmentsOf(bodyBuf);
+            // Lampiran (file/gambar) TIDAK disimpan ulang ke upstream lewat
+            // POST /session/<id>/message: endpoint itu bisa MENAGIH kredit dan
+            // menjalankan turn -> jawaban dobel. Byte lampiran diambil relay
+            // dari cache upload (diisi saat browser mengunggah lewat relay),
+            // lalu di-inline ke lane LLM pool.
             if (ctx.poolAnswerStream) {
               if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' mainOwns=' + (mainOwns ? 'Y' : 'N') + ' sisa_kredit_utama=' + Number(rem || 0).toFixed(2) + ' (stream)');
-              const gen = ctx.poolAnswerStream(sid, utxt);
+              const gen = ctx.poolAnswerStream(sid, utxt, atts);
               const done = sendPoolTurnStream(res, utxt, gen, 'pool-rotating');
               done.then((full) => {
                 if (full && ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', full); }
               }).catch(() => {});
               return true;
             }
-            const ans = await ctx.poolAnswer(sid, utxt);
+            const ans = await ctx.poolAnswer(sid, utxt, atts);
             if (ans && ans.text) {
               if (ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', ans.text); }
               if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' mainOwns=' + (mainOwns ? 'Y' : 'N') + ' sisa_kredit_utama=' + Number(rem || 0).toFixed(2));
@@ -790,7 +832,26 @@ export async function handleAppProxy(req, res, url, ctx) {
   // Jawaban atas pertanyaan owner ("kalau kredit owner someday tidak nol,
   // apakah upstream menagih owner?"): tidak - token owner tidak pernah
   // mencapai endpoint yang bisa menagih, hanya endpoint baca.
-  if (method !== 'GET' && ctx.isOwnerEmail) {
+  // Endpoint GIVING (memberi, tidak menagih kredit owner):
+  //   - POST /minimax-cloud/api/v1/uploads/prepare : memberi object_key + policy
+  //     OSS. WAJIB pakai kredensial owner, karena object_key terikat
+  //     x-oss-meta-mxa-user-id: kalau diunggah akun pool, lampiran tidak bisa
+  //     dibaca sesi owner (terbukti: LLM pool "tidak dapat mengakses file").
+  //   - POST /minimax-cloud/api/v1/signin/claim : check-in harian +400.
+  // Kredensial owner TIDAK pernah dipakai untuk endpoint yang menagih
+  // (turn, run agent, pembuatan sesi) - guard di bawah tetap berlaku.
+  const OWNER_GIVING_PATH = /\/minimax-cloud\/api\/v1\/(uploads\/prepare|signin\/claim)$/;
+  // Endpoint GIVING memakai kredensial OWNER dan owner DIPINDEKAT ke depan:
+  //  - uploads/prepare : object_key harus terikat akun login (bukan pool),
+  //    kalau terikat pool maka lampiran tidak bisa dibaca sesi owner.
+  //  - signin/claim    : check-in harian harus masuk ke akun yang sedang login.
+  if (OWNER_GIVING_PATH.test(url.pathname) && ctx.ownerCredAny) {
+    try {
+      const oc = await ctx.ownerCredAny();
+      if (oc && oc.token) candidates = [oc].concat(candidates.filter((c) => !ctx.isOwnerEmail(c.email)));
+    } catch (e) {}
+  }
+  if (method !== 'GET' && ctx.isOwnerEmail && !OWNER_GIVING_PATH.test(url.pathname)) {
     const kept = candidates.filter((c) => !ctx.isOwnerEmail(c.email));
     if (kept.length !== candidates.length) {
       if (ctx.log) ctx.log('OWNER-CRED-DROP method=' + method + ' path=' + url.pathname + ' dropped=' + (candidates.length - kept.length) + ' payer=' + kept.map((c) => acctLabel(c.email)).join('|'));
@@ -873,6 +934,32 @@ export async function handleAppProxy(req, res, url, ctx) {
           try {
             let txt = await upstream.text();
             lastTxt = txt;
+            // ===== UPLOAD PREPARE: alamat upload diarahkan ke relay =====
+            // object_key terikat akun pemanggil (x-oss-meta-mxa-user-id), jadi
+            // turn yang dibayar akun POOL tidak bisa membaca file milik akun
+            // owner. Supaya file tetap terbaca: browser mengunggah lewat relay,
+            // relay meneruskan multipart apa adanya ke OSS (signature policy
+            // tetap sah) dan menyimpan byte-nya untuk di-inline ke lane LLM.
+            if (/\/uploads\/prepare$/.test(url.pathname) && ctx.registerUpload) {
+              try {
+                const ju = JSON.parse(txt);
+                const instr = ju && (ju.upload_instruction || (ju.data && ju.data.upload_instruction));
+                const okey = String((ju && (ju.object_key || (ju.data && ju.data.object_key))) || '');
+                if (instr && instr.url && okey) {
+                  const upId = crypto.randomBytes(16).toString('hex');
+                  ctx.registerUpload(upId, { ossUrl: String(instr.url), objectKey: okey });
+                  // Host relay: 'host' DIHAPUS dari headers (DROP_REQ), jadi ambil dari
+                  // request asli / x-forwarded-host (Cloudflare tunnel).
+                  const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+                  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+                  const nu = Object.assign({}, instr, { url: (host ? proto + '://' + host : '') + '/relay/upload/' + upId });
+                  if (ju.upload_instruction) ju.upload_instruction = nu;
+                  else if (ju.data) ju.data.upload_instruction = nu;
+                  txt = JSON.stringify(ju);
+                  if (ctx.log) ctx.log('UPLOAD-PREPARE oid=' + okey.slice(0, 8) + ' -> relay id=' + upId.slice(0, 8));
+                }
+              } catch (e) {}
+            }
             // Daftar pesan: gabung pesan yang dilayani relay (fallback pool).
             if (ctx.relayStoreGet && /\/session\/[^/]+\/message$/.test(url.pathname)) {
               const extra = ctx.relayStoreGet(sid || '') || [];
@@ -883,12 +970,23 @@ export async function handleAppProxy(req, res, url, ctx) {
                   // Merge HARUS jalan walau upstream kosong: sesi yang turn-nya
                   // dilayani relay (pool) tidak ada di history upstream.
                   if (Array.isArray(arr4)) {
-                    const have = new Set(arr4.map((m) => String((m || {}).msg_content || '')));
-                    const add = extra.filter((m) => !have.has(String(m.content || ''))).map((m) => ({ msg_id: 'relay-' + m.ts + '-' + Math.random().toString(36).slice(2, 8), role: m.role, msg_type: 1, msg_content: m.content, timestamp: m.ts }));
-                    if (add.length) {
-                      if (j4.messages) j4.messages = arr4.concat(add);
-                      else if (j4.data && j4.data.messages) j4.data.messages = arr4.concat(add);
-                      else j4.messages = arr4.concat(add);
+                    // Buang balasan error KREDIT upstream ('50110:insufficient
+                    // balance (1008)') -> user melihat jawaban relay yang benar,
+                    // bukan sisa error upstream yang sudah basi.
+                    const ERR_RE = /^(50110|1008|insufficient|request failed|error)\b/i;
+                    const clean = arr4.filter((m) => !ERR_RE.test(String(((m || {}).msg_content) || '').trim()));
+                    // Dedupe per (role, isi) -> pesan user & assistant tampil
+                    // tepat satu kali, tidak dobel.
+                    const have = new Set(clean.map((m) => String((m || {}).role || '') + '\u0000' + String((m || {}).msg_content || '')));
+                    const add = extra.filter((m) => !have.has(String(m.role || '') + '\u0000' + String(m.content || ''))).map((m) => ({ msg_id: 'relay-' + m.ts + '-' + Math.random().toString(36).slice(2, 8), role: m.role, msg_type: 1, msg_content: m.content, timestamp: m.ts }));
+                    // 'clean' (tanpa error kredit) SELALU dipakai, bukan hanya kalau
+                    // ada pesan relay -> balasan error upstream yang basi hilang
+                    // dari history walaupun tidak ada turn fallback.
+                    const merged = clean.concat(add);
+                    if (add.length || merged.length !== arr4.length) {
+                      if (j4.messages) j4.messages = merged;
+                      else if (j4.data && j4.data.messages) j4.data.messages = merged;
+                      else j4.messages = merged;
                       txt = JSON.stringify(j4);
                     }
                   }
