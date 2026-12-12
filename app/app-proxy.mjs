@@ -783,6 +783,20 @@ export async function handleAppProxy(req, res, url, ctx) {
       }
     }
   }
+  // GUARD KERAS (2026-12-12): kredensial OWNER hanya boleh dipakai untuk request
+  // upstream yang MEMBACA (method GET). Method lain (POST/PUT/DELETE) - termasuk
+  // pembuatan sesi, turn, dan run agent - TIDAK boleh memakai token owner,
+  // karena upstream bisa MENAGIH kredit akun owner di endpoint itu.
+  // Jawaban atas pertanyaan owner ("kalau kredit owner someday tidak nol,
+  // apakah upstream menagih owner?"): tidak - token owner tidak pernah
+  // mencapai endpoint yang bisa menagih, hanya endpoint baca.
+  if (method !== 'GET' && ctx.isOwnerEmail) {
+    const kept = candidates.filter((c) => !ctx.isOwnerEmail(c.email));
+    if (kept.length !== candidates.length) {
+      if (ctx.log) ctx.log('OWNER-CRED-DROP method=' + method + ' path=' + url.pathname + ' dropped=' + (candidates.length - kept.length) + ' payer=' + kept.map((c) => acctLabel(c.email)).join('|'));
+      candidates = kept;
+    }
+  }
   if (mainOnlyPath && ctx.log) ctx.log('MAINONLY ' + url.pathname + ' main=' + (userCred ? 'Y' : 'N') + ' cands=' + candidates.map((c) => acctLabel(c.email)).join('|'));
   if (!candidates.length) {
     res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
@@ -835,7 +849,7 @@ export async function handleAppProxy(req, res, url, ctx) {
         const apiRes = await ctx.apiModeUpstream(url.pathname + url.search, bodyBuf);
         if (apiRes) { upstream = apiRes; usedCred = { email: 'api-dedicated' }; break; }
       }
-      if (ctx.log) ctx.log('UP ' + acctLabel(cred && cred.email) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
+      if (ctx.log) ctx.log('UP ' + acctLabel(cred && cred.email) + ' ' + method + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: pBody || undefined });
       // Deteksi error KREDIT: MiniMax balas HTTP 200 + base_resp.status_code 1008/50110
       // ("insufficient balance"). Kalau tidak dicek di body, error-nya lolos ke user
@@ -930,7 +944,7 @@ export async function handleAppProxy(req, res, url, ctx) {
           topUpTried = true;
           const tu = await ctx.topUp(cred.email);
           if (tu && tu.claimed) {
-            if (ctx.log) ctx.log('UP ' + acctLabel(cred && cred.email) + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
+            if (ctx.log) ctx.log('UP ' + acctLabel(cred && cred.email) + ' ' + method + ' ' + urlOut.pathname + ' ? ' + urlOut.search.slice(0, 36));
       upstream = await ctx.fetchUpstream(target, { method, headers: h, body: pBody || undefined });
             if (![401, 402, 403, 50110].includes(upstream.status)) { usedCred = cred; LAST_GOOD = { cred: cred, at: Date.now() }; if (sid) ctx.recordSession(sid, cred.email); break; }
           }
