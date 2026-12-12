@@ -359,26 +359,31 @@ export function createCheckinService(opts) {
               counters.failed++;
               if (stt.http === 429) counters.throttled++;
               mark(email, day, 'failed', { err: String(stt.err || '').slice(0, 90) });
+              // Circuit breaker: hanya reset saat upstream BALAS SUDAH (ok). Kegagalan
+              // lain (mis. 401/429) tidak boleh mereset - tujuannya menahan relentlessly
+              // saat upstream sedang rusak, bukan cuma barisan 500 yang berturut-turut.
               if (stt.http === 500) {
                 upstreamFails++;
                 if (upstreamFails >= cfg.upstreamFailThreshold) upstreamDown = true;
-              } else {
-                upstreamFails = 0;
               }
             } else if (stt.claimedToday || stt.todayStatus === 3) {
+              upstreamFails = 0;
               row.status = 'already';
               counters.already++;
               mark(email, day, 'already', {});
             } else if (stt.todayStatus === null || stt.todayStatus === undefined || stt.todayStatus === 4) {
               // Panel tanpa entry is_today (mis. scene 4): TIDAK eligible hari ini - bukan error.
+              upstreamFails = 0;
               row.status = 'no_today';
               counters.noToday++;
               mark(email, day, 'no_today', {});
             } else if (stt.todayStatus !== 1 && stt.todayStatus !== 2) {
+              upstreamFails = 0;
               row.status = 'not_eligible';
               counters.notEligible++;
               mark(email, day, 'not_eligible', {});
             } else if (o.dryRun) {
+              upstreamFails = 0;
               row.status = 'ready';
               counters.ready++;
             } else {
@@ -390,6 +395,7 @@ export function createCheckinService(opts) {
                 if (st2.ok && !st2.claimedToday) cl = await claimSignin(tok);
               }
               if (cl.claimResult === 1) {
+                upstreamFails = 0;
                 row.status = 'claimed';
                 row.points = cl.points;
                 counters.claimed++;
