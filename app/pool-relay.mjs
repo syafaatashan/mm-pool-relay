@@ -408,7 +408,10 @@ async function ownerAccountCred() {
   ownerRefreshPromise = (async () => {
     try {
       if (!ownerCredFile.refreshToken) {
-        log('kredensial owner kedaluwarsa dan tidak punya refresh token -> perlu login ulang owner (POST /owner/device/start)');
+        if (!global.__ownerWarnAt || Date.now() - global.__ownerWarnAt > 600000) {
+          global.__ownerWarnAt = Date.now();
+          log('kredensial owner kedaluwarsa dan tidak punya refresh token -> perlu login ulang owner (POST /owner/device/start)');
+        }
         return null;
       }
       const om = await import('./lib/oauth.mjs');
@@ -540,7 +543,7 @@ function relayStoreGet(sid) { return relayStore[String(sid)] || []; }
 let mainCreditCache = { at: 0, rem: -1 };
 async function mainCreditRemaining() {
   if (Date.now() - mainCreditCache.at < 60000) return mainCreditCache.rem;
-  const uc = await userCred();
+  const uc = await userCredFresh();
   if (!uc) { mainCreditCache = { at: Date.now(), rem: 0 }; return 0; }
   try {
     const r = await fetch('https://agent.minimax.io/minimax-cloud/api/v1/credit/details?client=web&page_size=100', { headers: { Authorization: 'Bearer ' + uc.token, accept: 'application/json' }, signal: AbortSignal.timeout(25000) });
@@ -553,7 +556,7 @@ async function mainCreditRemaining() {
 // Fallback STREAM: kirim teks LLM sedikit demi sedikit (byte pertama cepat ->
 // Cloudflare tidak 524; jawaban panjang tidak terpotong; app render progresif).
 async function* poolAnswerStream(sid, userText) {
-  const uc = await userCred();
+  const uc = await userCredFresh();
   const lines = [];
   try {
     if (uc) {
@@ -668,19 +671,34 @@ const MAIN_OWNS_CACHE = new Map();
 async function mainOwnsSession(sid) {
   const hit = MAIN_OWNS_CACHE.get(String(sid));
   if (hit && Date.now() - hit.at < 120000) return hit.own;
-  const uc = await userCred();
-  if (!uc) return false;
+  // FAKTA LOKAL: peta sesi relay (app-proxy-sessions.json) -> pemilik sesi.
+  // Dipakai saat kredensial owner tidak bisa dipakai (basi/tanpa refresh):
+  // tanpa ini relay menyimpulkan "sesi bukan akun utama" -> gate kredit pool
+  // mati -> upstream 401 invalid_token -> prompt owner gagal (bug 2026-12-12).
+  const localOwner = () => String(appSessions[sid] || sessionOwners[sid] || '').toLowerCase() === OWNER_EMAIL;
+  const uc = await userCredFresh();
+  if (!uc) {
+    const own = localOwner();
+    MAIN_OWNS_CACHE.set(String(sid), { own: own, at: Date.now() });
+    return own;
+  }
   try {
     const r = await cloudCall3(uc.token, 'GET', '/minimax-cloud/api/v1/session/' + encodeURIComponent(sid) + '?client=desktop');
     const br = (r.json && r.json.base_resp) || {};
-    const own = Number(br.status_code || 0) === 0 && !!(r.json && r.json.session);
+    const code = Number(br.status_code || 0);
+    // 401 = token owner basi -> fakta upstream tidak bisa dipakai -> fakta lokal.
+    const own = (r.status === 401 || r.status === 403) ? localOwner() : (code === 0 && !!(r.json && r.json.session));
     MAIN_OWNS_CACHE.set(String(sid), { own: own, at: Date.now() });
     return own;
-  } catch (e) { return false; }
+  } catch (e) {
+    const own = localOwner();
+    MAIN_OWNS_CACHE.set(String(sid), { own: own, at: Date.now() });
+    return own;
+  }
 }
 // Jawab pakai LLM dari akun pool (kredit type-2), konteks dari sesi akun utama.
 async function poolAnswer(sid, userText) {
-  const uc = await userCred();
+  const uc = await userCredFresh();
   const lines = [];
   try {
     if (uc) {
@@ -913,7 +931,7 @@ async function mintMainToken() {
     if (!at) return { ok: false, reason: 'token_gagal' };
     userOAuth = { accessToken: at, refreshToken: (tk.json || {}).refresh_token || '', expiresAtMs: Date.now() + Number((tk.json || {}).expires_in || 43200) * 1000, at: Date.now() };
     try { fs.writeFileSync(USER_OAUTH_FILE, JSON.stringify(userOAuth, null, 2), 'utf8'); } catch (e) {}
-    lastGoodUser = { email: 'user@main', token: at };
+    lastGoodUser = { email: 'user@main', token: at, expiresAtMs: Date.now() + Number((tk.json || {}).expires_in || 43200) * 1000 };
     log('akun utama token di-mint ulang dari cookie sesi (device approve)');
     return { ok: true, expiresAtMs: userOAuth.expiresAtMs };
   } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 90) }; }
@@ -923,14 +941,14 @@ async function userCred() {
   //     Dipakai untuk identitas + kepemilikan sesi cloud. TIDAK pernah dirotasi.
   const oc = await ownerAccountCred();
   if (oc) {
-    lastGoodUser = { email: oc.email, token: oc.token };
+    lastGoodUser = { email: oc.email, token: oc.token, expiresAtMs: Number((ownerCredFile && ownerCredFile.expiresAtMs) || 0) };
     return lastGoodUser;
   }
   // refresh gagal / tidak ada -> lanjut ke user-oauth.json / mint dari cookie sesi
   if (!userOAuth || !userOAuth.accessToken) return lastGoodUser;
   const exp = Number(userOAuth.expiresAtMs || 0);
   if (!exp || exp - 120000 > Date.now()) {
-    lastGoodUser = { email: 'user@main', token: userOAuth.accessToken };
+    lastGoodUser = { email: 'user@main', token: userOAuth.accessToken, expiresAtMs: exp };
     return lastGoodUser;
   }
   if (userRefreshPromise) {
@@ -950,13 +968,27 @@ async function userCred() {
   })();
   const c = await userRefreshPromise.catch(() => null);
   userRefreshPromise = null;
-  if (c && c.accessToken) { lastGoodUser = { email: 'user@main', token: c.accessToken }; return lastGoodUser; }
+  if (c && c.accessToken) { lastGoodUser = { email: 'user@main', token: c.accessToken, expiresAtMs: Number((userOAuth && userOAuth.expiresAtMs) || 0) }; return lastGoodUser; }
   // Refresh gagal -> mint token baru dari cookie sesi (self-heal).
   try {
     const m = await mintMainToken();
     if (m && m.ok) return lastGoodUser;
   } catch (e) {}
   return lastGoodUser;
+}
+// Kredensial yang MASIH SAHIH untuk call upstream. lastGoodUser bisa BASI
+// (token owner kedaluwarsa) -> upstream balas 401 invalid_token dan, kalau
+// sempat dipakai, menagih akun owner (kredit 0 -> 402 insufficient). Semua
+// call upstream yang membebankan kredit WAJIB lewat fungsi ini.
+async function userCredFresh() {
+  const oc = await ownerAccountCred();
+  if (oc) return { email: oc.email, token: oc.token, expiresAtMs: Number((ownerCredFile && ownerCredFile.expiresAtMs) || 0) };
+  const uc = await userCred();
+  if (!uc) return null;
+  const exp = Number(uc.expiresAtMs || 0);
+  if (!exp) return null;
+  if (exp - 120000 <= Date.now()) return null;
+  return uc;
 }
 // Identitas yang ditampilkan UI (dikunci ke akun utama).
 const APP_IDENT_FILE = path.join(DIR, 'app-identity.json');
@@ -1396,7 +1428,9 @@ const APP_CTX = {
   mergeCreds: (n) => mergeCreds(n),
   mergeTree: () => mergeTree(),
   pinnedCred: async () => { const c = await pinnedCred(); return c ? { email: c.email, token: c.token } : null; },
-  topUp: async (email) => (/main|user/i.test(String(email)) ? topUpMain() : checkin.claimFor(email)),
+  topUp: async (email) => (String(email || '').toLowerCase() === OWNER_EMAIL
+    ? { ok: false, claimed: false, reason: 'akun owner tidak diklaim otomatis (bukti negatif kredit owner)' }
+    : (/main|user/i.test(String(email)) ? topUpMain() : checkin.claimFor(email))),
   markExhausted: (email) => { try { poolMod.markPoolExhausted(DIR, email, 0); } catch (e) {} },
   credForEmail: async (email) => { const c = await credForEmail(email); return c ? { email: c.email, token: c.token } : null; },
   agentOwner: (id) => agentOwnerOf(id),
@@ -1438,7 +1472,11 @@ const APP_CTX = {
     return null;
   },
   userCred: () => userCred(),
+  userCredFresh: () => userCredFresh(),
+  isOwnerEmail: (e) => String(e || '').toLowerCase() === OWNER_EMAIL,
   ownerCred: (sid) => ownerCred(sid),
+  // Sesi milik akun OWNER menurut fakta lokal (peta sesi relay).
+  isOwnerSession: (sid) => String(appSessions[sid] || sessionOwners[sid] || '').toLowerCase() === OWNER_EMAIL,
   recordSession: (sid, email) => recordSession(sid, email),
   mainOwnsSession: (sid) => mainOwnsSession(sid),
   mainCreditRemaining: () => mainCreditRemaining(),
@@ -2470,7 +2508,13 @@ async function handle(req, res) {
         payerCredit = await liveCredit(pp.email, pp.token);
       }
     } catch (e) { /* payer tidak terbaca -> null, jangan gagalkan status */ }
-    const ownerInstalled = !!a && String(a.email).toLowerCase() === OWNER_EMAIL;
+    // IDENTITAS dari BINDING owner (owner-cred.json terpasang), bukan dari akun
+    // pool yang kebetulan dipakai saat kredensial owner kedaluwarsa. Status
+    // kredensial owner dilaporkan TERPISAH supaya jujur (Amandemen 1).
+    const ownerBound = !!ownerCredFile;
+    const ownerExp = Number((ownerCredFile && ownerCredFile.expiresAtMs) || 0);
+    const ownerFresh = ownerBound && (!ownerExp || ownerExp - 120000 > Date.now());
+    const liveAccount = a ? (String(a.email).toLowerCase() === OWNER_EMAIL ? OWNER_EMAIL : (String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1])) : null;
     return json(res, 200, {
       lane: 'pool',
       payer: 'pool',
@@ -2479,11 +2523,17 @@ async function handle(req, res) {
       payerAccount: payerAccount,
       payerCredit: payerCredit,
       ownerExcludedFromPayer: true,
-      uiIdentity: ownerInstalled ? OWNER_EMAIL : (ident.name || 'MiniMax504995'),
+      uiIdentity: ownerBound ? OWNER_EMAIL : (ident.name || 'MiniMax504995'),
       uiIdentityName: ident.name || '',
       uiIdentityLocked: true,
-      appAccount: ownerInstalled ? OWNER_EMAIL
-        : (a ? (String(a.email).slice(0, 4) + '***@' + String(a.email).split('@')[1]) : null),
+      uiIdentitySource: ownerBound ? 'owner-binding' : 'upstream-fallback',
+      appAccount: ownerBound ? OWNER_EMAIL : liveAccount,
+      appAccountSource: ownerBound ? 'owner-binding' : 'upstream-fallback',
+      ownerCredentialValid: ownerFresh,
+      ownerCredentialExpiresAtMs: ownerExp,
+      ownerCredentialHasRefresh: !!(ownerCredFile && ownerCredFile.refreshToken),
+      liveUpstreamAccount: liveAccount,
+      liveUpstreamAccountIsOwner: !!(a && String(a.email).toLowerCase() === OWNER_EMAIL),
       appRemainingCredit: payerCredit,
       appCreditSource: 'pool-credit',
       switchWhenBelow: APP_MIN_CREDIT,
@@ -2521,6 +2571,9 @@ async function handle(req, res) {
       ownerTokenValid: !!oc,
       ownerExpiresAtMs: Number((ownerCredFile && ownerCredFile.expiresAtMs) || 0),
       ownerHasRefresh: !!(ownerCredFile && ownerCredFile.refreshToken),
+      ownerBound: !!ownerCredFile,
+      ownerCredentialFresh: !!(ownerCredFile && (!Number(ownerCredFile.expiresAtMs || 0) || Number(ownerCredFile.expiresAtMs) - 120000 > Date.now())),
+      ownerEmailFull: OWNER_EMAIL,
       ownerInPool: rank.some((a) => String(a.email || '').toLowerCase() === OWNER_EMAIL),
       ownerExcludedFromPayer: true,
       mainAccount: ac ? mask(ac.email) : null,
@@ -3055,6 +3108,9 @@ async function handle(req, res) {
       const st = JSON.parse(fs.readFileSync(path.join(DIR, 'cloud-pool-state.json'), 'utf8'));
       owner = (st.sessions || {})[sid] || null;
     } catch (e) {}
+    // Sesi milik akun OWNER: kredensial owner TIDAK boleh jadi payer turn
+    // (kredit owner 0 -> upstream 402 insufficient balance).
+    if (owner && String(owner).toLowerCase() === OWNER_EMAIL) { log('OWNER-TURN-NO-PAYER ' + String(sid).slice(0, 10)); owner = null; }
     let token = null;
     if (owner) {
       const sc = await sessionCredFor(owner);
@@ -3219,6 +3275,8 @@ server.on('upgrade', async (req, socket, head) => {
     const sidM = String(u.searchParams.get('session_id') || u.searchParams.get('sessionId') || u.searchParams.get('sid') || ((u.pathname.match(/(\d{15,})/) || [])[1]) || '');
     let cred = null;
     try { if (sidM && APP_CTX.ownerCred) cred = await APP_CTX.ownerCred(sidM); } catch (e) {}
+    // Stream pun tidak boleh memakai token owner (menagih kredit owner).
+    if (cred && String(cred.email || '').toLowerCase() === OWNER_EMAIL) cred = null;
     if (!cred) { try { if (APP_CTX.dedicatedCred) cred = await APP_CTX.dedicatedCred(); } catch (e) {} }
     if (!cred) { try { if (APP_CTX.poolCred) cred = await APP_CTX.poolCred(); } catch (e) {} }
     if (!cred || !cred.token) { try { socket.destroy(); } catch (e) {} return; }

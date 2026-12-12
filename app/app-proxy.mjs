@@ -153,7 +153,13 @@ function pollKey(method, url, bodyText) {
 function acctLabel(email) {
   const e = String(email || '');
   if (!e || e === 'anon') return 'anon';
+  if (e.indexOf('@') === -1) return e;   // label non-email (mis. 'pool-rotating')
   if (/main|user/i.test(e)) return 'main';
+  // Akun OWNER harus TERBEDA dari akun pool di log & header. Sebelum ini
+  // kiflyr@gmail.com tercetak 'pool-ki***' -> audit tidak bisa bedakan
+  // siapa yang ditagih (bug owner 2026-12-12 08:29).
+  const oe = String(process.env.POOL_RELAY_OWNER_EMAIL || 'kiflyr@gmail.com').toLowerCase();
+  if (e.toLowerCase() === oe) return 'owner-ki***';
   return 'pool-' + e.slice(0, 2) + '***';
 }
 // Respons TERAKHIR dari akun utama untuk path history (sidebar/tree/project).
@@ -227,7 +233,7 @@ function userContentOf(bodyBuf) {
   try { const j = JSON.parse((bodyBuf || Buffer.alloc(0)).toString('utf8')); return String(j.content || j.text || ''); } catch (e) { return ''; }
 }
 // Balas turn sebagai SSE frame gaya MiniMax (dipakai fallback kredit pool).
-function sendPoolTurn(res, userText, answer) {
+function sendPoolTurn(res, userText, answer, account) {
   const ms = Date.now();
   const turnId = crypto.randomUUID();
   const qk = 'turn:' + turnId;
@@ -239,20 +245,20 @@ function sendPoolTurn(res, userText, answer) {
     { type: 6, agent_message_chunk: { msg_id: 'msg-' + hex(), chunk_index: 0, finish: true, finish_reason: 'stop', timestamp: ms, role: 'assistant', turn_id: turnId, query_key: qk } },
     { type: 2, agent_message: { msg_id: 'msg-' + hex(), role: 'assistant', msg_type: 1, msg_content: answer, timestamp: ms, source: 'api' }, source: 'api' }
   ];
-  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-relay-pool-llm': '1' });
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-relay-pool-llm': '1', 'x-relay-credit-source': 'pool-credit', 'x-relay-payer-account': acctLabel(account || 'pool-rotating') });
   for (const fr of frames) { try { res.write('data:' + JSON.stringify(fr) + '\n\n'); } catch (e) {} }
   try { res.end(); } catch (e) {}
   return true;
 }
 // Balas turn sebagai SSE frame gaya MiniMax, teks dialirkan per potongan
 // (byte pertama cepat -> Cloudflare tidak 524; jawaban panjang utuh).
-function sendPoolTurnStream(res, userText, gen) {
+function sendPoolTurnStream(res, userText, gen, account) {
   const ms = Date.now();
   const turnId = crypto.randomUUID();
   const qk = 'turn:' + turnId;
   const msgId = 'msg-' + crypto.randomBytes(8).toString('hex');
   const write = (o) => { try { res.write('data:' + JSON.stringify(o) + '\n\n'); } catch (e) {} };
-  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-relay-pool-llm': '1' });
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-relay-pool-llm': '1', 'x-relay-credit-source': 'pool-credit', 'x-relay-payer-account': acctLabel(account || 'pool-rotating') });
   write({ type: 10 });
   write({ type: 'query_collapse_view', query_collapse_view: { force_expanded: false, processing_started_at_ms: ms, query_key: qk, current_turn_id: turnId } });
   write({ type: 2, agent_message: { msg_id: String(ms) + '01', role: 'user', msg_type: 1, msg_content: userText, timestamp: ms, source: 'api' }, source: 'api' });
@@ -619,13 +625,19 @@ export async function handleAppProxy(req, res, url, ctx) {
     // dipakai sebagai penentu; facts dari MiniMax yang sahih.)
     let mainOwns = false;
     try { mainOwns = !!(ctx.mainOwnsSession && await ctx.mainOwnsSession(sid)); } catch (e) {}
-    const owner = mainOwns ? null : await ctx.ownerCred(sid);
+    // Sesi milik akun OWNER (akun login relay). Fakta lokal: peta sesi relay
+    // (app-proxy-sessions.json) menyebut akun owner sebagai pemilik sesi ini.
+    // ownerSession = sesi yang kredensial owner-nya TIDAK BOLEH jadi payer.
+    const ownerSession = mainOwns || !!(ctx.isOwnerSession && await ctx.isOwnerSession(sid));
+    // Kredensial owner = identitas + pembaca history. Untuk sesi owner (turn),
+    // owner cred tidak boleh masuk daftar kandidat payer.
+    const owner = ownerSession ? null : await ctx.ownerCred(sid);
     // ===== FALLBACK KREDIT POOL =====
     // Sesi milik akun cookies user TETAP di sana (tidak dipindah). Kalau kredit
     // type-2 akun utama habis, cloud runner MiniMax balas 50110 -> chat mati.
     // Fallback: relay menjalankan turnnya lewat LLM api key terpadu (kredit pool).
     const isTurnPost = method === 'POST' && /\/message$/.test(url.pathname);
-    if (isTurnPost && mainOwns && ctx.mainCreditRemaining && ctx.poolAnswer) {
+    if (isTurnPost && ownerSession && ctx.mainCreditRemaining && ctx.poolAnswer) {
       try {
         {
           const rem = await ctx.mainCreditRemaining();
@@ -633,12 +645,12 @@ export async function handleAppProxy(req, res, url, ctx) {
           // (kredit 1.900 akun pool). 'auto' (default) -> pakai pool hanya saat
           // kredit akun utama tidak cukup, jadi tool/agent server-side ikut jalan.
           const poolTurn = String(process.env.POOL_RELAY_POOL_TURN || 'always').toLowerCase();
-          if (poolTurn === 'always' || rem < 5) {
+          if (poolTurn === 'always' || (rem !== null && rem !== undefined && rem < 5)) {
             const utxt = userContentOf(bodyBuf);
             if (ctx.poolAnswerStream) {
-              if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' sisa_kredit_utama=' + rem.toFixed(2) + ' (stream)');
+              if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' mainOwns=' + (mainOwns ? 'Y' : 'N') + ' sisa_kredit_utama=' + Number(rem || 0).toFixed(2) + ' (stream)');
               const gen = ctx.poolAnswerStream(sid, utxt);
-              const done = sendPoolTurnStream(res, utxt, gen);
+              const done = sendPoolTurnStream(res, utxt, gen, 'pool-rotating');
               done.then((full) => {
                 if (full && ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', full); }
               }).catch(() => {});
@@ -647,22 +659,45 @@ export async function handleAppProxy(req, res, url, ctx) {
             const ans = await ctx.poolAnswer(sid, utxt);
             if (ans && ans.text) {
               if (ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', ans.text); }
-              if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' sisa_kredit_utama=' + rem.toFixed(2));
-              return sendPoolTurn(res, utxt, ans.text);
+              if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' mainOwns=' + (mainOwns ? 'Y' : 'N') + ' sisa_kredit_utama=' + Number(rem || 0).toFixed(2));
+              return sendPoolTurn(res, utxt, ans.text, ans.account);
             }
           }
         }
       } catch (e) { if (ctx.log) ctx.log('WARN fallback pool: ' + String((e && e.message) || e).slice(0, 90)); }
     }
-    if (owner) {
+    if (ownerSession) {
+      // Sesi milik akun OWNER. Kredensial owner TIDAK boleh jadi payer: kredit
+      // owner 0 -> upstream 402 'insufficient balance'; token basi -> 401
+      // invalid_token (bug owner 2026-12-12 08:29). Jawaban turn dilayani
+      // relay lewat poolAnswer (kredit pool code, atas nama relay).
+      if (isTurnPost) {
+        if (ctx.log) ctx.log('OWNER-TURN-NO-PAYER ' + String(sid).slice(0, 10));
+        candidates.push(...(await ctx.candidateCreds(2)));
+      } else if (userCred) {
+        // History/metadata sesi owner -> dibaca dengan kredensial owner (tanpa kredit).
+        candidates.push(userCred);
+      } else {
+        candidates.push(...(await ctx.candidateCreds(2)));
+      }
+    } else if (owner) {
       // Owner sesi (akun pool yg bikin sesi itu) -> turn & history konsisten.
       candidates.push(owner);
       // Fallback kalau token owner tidak valid: coba akun lain (403 akan ditolak upstream).
-      if (userCred) candidates.push(userCred);
+      // Kredensial owner TIDAK boleh jadi payer turn (kredit owner 0 -> 402).
+      if (userCred && !isTurnPost) candidates.push(userCred);
       candidates.push(...(await ctx.candidateCreds(2)));
     } else if (userCred) {
-      // Sesi milik akun utama -> pakai akun utama (kredit dia sendiri, bukan pool).
-      candidates.push(userCred);
+      if (isTurnPost) {
+        // Kredensial owner tidak boleh jadi payer turn -> pakai akun pool.
+        if (ctx.log) ctx.log('TURN-NO-OWNER-PAYER ' + String(sid).slice(0, 10));
+        const pc = await ctx.poolCred();
+        if (pc) candidates.push(pc);
+        candidates.push(...(await ctx.candidateCreds(2)));
+      } else {
+        // Sesi milik akun utama -> pakai akun utama (kredit dia sendiri, bukan pool).
+        candidates.push(userCred);
+      }
     } else if (ctx.pinSessions && ctx.pinSessions()) {
       const d = await ctx.dedicatedCred();
       if (d) candidates.push(d);
@@ -960,6 +995,11 @@ export async function handleAppProxy(req, res, url, ctx) {
   // Request tetap dilayani token pool; header ini hanya menandai identitas relay.
   out['x-relay-payer'] = String(process.env.POOL_RELAY_OWNER_EMAIL || 'kiflyr@gmail.com');
   out['x-relay-lane'] = 'pool';
+  // Sumber kredit yang SEBENARNYA menanggung request ini + akun upstream yang
+  // melayani. Akun OWNER tidak boleh muncul di sini untuk request yang
+  // membebankan kredit (turn/message) - pact: payer = kredit pool code.
+  out['x-relay-credit-source'] = 'pool-credit';
+  out['x-relay-payer-account'] = acctLabel(usedCred && usedCred.email);
   if (softSpec) {
     let body = null;
     let good = false;
