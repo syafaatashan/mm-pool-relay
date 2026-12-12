@@ -157,7 +157,9 @@ export function createCheckinService(opts) {
     delayMs: Number(process.env.POOL_RELAY_CHECKIN_DELAY_MS || 700),
     // Budget relogin per sweep (bounded) -> server login tidak pernah dibanjiri.
     // POOL_RELAY_CHECKIN_LOGIN_BUDGET=0 mematikan relogin sepenuhnya (escape hatch).
-    loginBudget: Math.max(0, Number.isFinite(rawLoginBudget) ? rawLoginBudget : 60)
+    loginBudget: Math.max(0, Number.isFinite(rawLoginBudget) ? rawLoginBudget : 60),
+    // Circuit breaker: jumlah 500 beruntun dari upstream sebelum sweep dihentikan.
+    upstreamFailThreshold: Math.max(1, Number(process.env.POOL_RELAY_CHECKIN_UPSTREAM_FAILS || 12))
   };
   // Adaptive throttle: ukur lag event-loop. Container 0,1 vCPU -> saat relay melayani
   // request user, sweep otomatis melambat supaya app tidak ikut lambat.
@@ -305,17 +307,25 @@ export function createCheckinService(opts) {
     const counters = {
       pool: all.length, todo: todo.length, skipped: skipped, scanned: 0,
       claimed: 0, already: 0, ready: 0, failed: 0, throttled: 0, points: 0,
-      tokenDead: 0, relogin: 0, retried: 0, noToday: 0, notEligible: 0
+      tokenDead: 0, relogin: 0, retried: 0, noToday: 0, notEligible: 0,
+      upstreamDown: 0
     };
     // Budget relogin direset tiap sweep (batas keras per run).
     loginLeft = cfg.loginBudget;
     loginTries = 0;
+    // Circuit breaker: kalau upstream balas 500 beruntun, stop sweep (hemat kuota
+    // server + jangan generate 1577 percobaan sia-sia). Sisanya ditandai 'failed'
+    // supaya retryBackoffMs berlaku di siklus berikutnya.
+    let upstreamFails = 0;
+    let upstreamDown = false;
+    const processed = new Set();
     rows = [];
     progress = { day: day, started: started, todo: todo.length, done: 0, counters: counters };
     let idx = 0;
     const nw = Math.max(1, Math.min(Number(o.concurrency) || cfg.concurrency, 32));
     const worker = async () => {
       for (;;) {
+        if (upstreamDown) return; // circuit breaker: hentikan probe saat upstream 500
         const i = idx++;
         if (i >= todo.length) return;
         // Busy guard: relay sedang melayani request user -> sweep mundur (anti 502 dari Cloudflare).
@@ -325,6 +335,7 @@ export function createCheckinService(opts) {
           await sleep(1500);
         }
         const email = todo[i];
+        processed.add(email);
         const row = { email: maskEmail(email), at: Date.now() };
         try {
           const tok = await tokenFor(email, pool[email] || {}, counters);
@@ -333,6 +344,7 @@ export function createCheckinService(opts) {
             row.err = 'token_mati';
             counters.tokenDead++;
             counters.failed++;
+            mark(email, day, 'failed', { err: 'token_mati' });
           } else {
             let stt = await signinStatus(tok);
             if (!stt.ok && stt.http === 0) {
@@ -346,6 +358,13 @@ export function createCheckinService(opts) {
               row.err = stt.err;
               counters.failed++;
               if (stt.http === 429) counters.throttled++;
+              mark(email, day, 'failed', { err: String(stt.err || '').slice(0, 90) });
+              if (stt.http === 500) {
+                upstreamFails++;
+                if (upstreamFails >= cfg.upstreamFailThreshold) upstreamDown = true;
+              } else {
+                upstreamFails = 0;
+              }
             } else if (stt.claimedToday || stt.todayStatus === 3) {
               row.status = 'already';
               counters.already++;
@@ -385,6 +404,7 @@ export function createCheckinService(opts) {
                 row.err = 'claim_result=' + cl.claimResult + ' ' + String(cl.baseMsg || '').slice(0, 60);
                 counters.failed++;
                 if (cl.http === 429) counters.throttled++;
+                mark(email, day, 'failed', { err: String(row.err).slice(0, 90) });
               }
             }
           }
@@ -392,6 +412,7 @@ export function createCheckinService(opts) {
           row.status = 'failed';
           row.err = String((e && e.message) || e).slice(0, 90);
           counters.failed++;
+          mark(email, day, 'failed', { err: String(row.err).slice(0, 90) });
         }
         rows.push(row);
         counters.scanned++;
@@ -403,6 +424,17 @@ export function createCheckinService(opts) {
     const workers = [];
     for (let w = 0; w < nw; w++) workers.push(worker());
     await Promise.all(workers);
+    // Upstream 500 beruntun -> sisa akun ditandai 'failed' (bukan dicoba), supaya
+    // retryBackoffMs berlaku di sweep berikutnya dan server upstream tidak dibanjiri.
+    if (upstreamDown) {
+      for (const email of todo) {
+        if (processed.has(email)) continue;
+        mark(email, day, 'failed', { err: 'upstream_down' });
+        counters.failed++;
+        counters.upstreamDown++;
+      }
+      log('check-in sweep dihentikan: upstream 500 beruntun, sisa ' + counters.upstreamDown + ' akun ditandai failed (backoff aktif)');
+    }
     flushTokens();
     state.running = false;
     state.lastRun = {
