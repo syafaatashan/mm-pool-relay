@@ -2251,9 +2251,11 @@ async function handleAnthropic(req, res, opts) {
         }
       }
     } catch (e) {}
+    try { res.setHeader('x-relay-model-actual', String(model)); } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(txt);
   }
+  try { res.setHeader('x-relay-model-actual', String(model)); } catch (e) {}
   await sseStart(res);
   const src = sniffUsage(upstream.body, (u) => { try { usageMeter.record({ tenant: tenant, model: model, usage: u, account: m4Account, source: 'relay' }); } catch (e) {} try { if (m4Account && creditEngine.config().enabled) { ensurePledge(m4Account); const ch = creditEngine.charge(m4Account, u); if (ch) log('M4 biaya ' + ch.email + ' $' + ch.cost + ' (dari ' + ch.from + ') sisa ' + ch.remaining); try { ensureConverted(m4Account).then(() => { const cv = convertLedger.consume(m4Account, ch ? ch.cost : 0); if (cv && cv.from === 'converted') log('type-1 konversi terpakai, sisa ' + cv.remaining); }).catch(() => {}); } catch (e2) {} } } catch (e) {} });
   const reader = src.getReader(); const dec = new TextDecoder();
@@ -2365,9 +2367,11 @@ async function handleOpenAI(req, res, opts) {
       },
     };
     cors(res);
+    try { res.setHeader('x-relay-model-actual', String(model)); } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify(openaiShape));
   }
+  try { res.setHeader('x-relay-model-actual', String(model)); } catch (e) {}
   await sseStart(res);
   const reader = upstream.body.getReader(); const dec = new TextDecoder(); let buf = ''; let id = 'chatcmpl-' + Date.now();
   const created = Math.floor(Date.now() / 1000);
