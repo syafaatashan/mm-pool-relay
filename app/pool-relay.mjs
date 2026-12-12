@@ -552,13 +552,26 @@ function relayStoreGet(sid) { return relayStore[String(sid)] || []; }
 //     Byte inilah yang di-inline ke lane LLM pool, karena lane LLM mengabaikan
 //     field 'attachments' (terbukti 2026-12-12: model bilang file tak tersedia).
 const UPLOAD_TTL_MS = Number(process.env.POOL_RELAY_UPLOAD_TTL_MS || 1800000);
-const UPLOAD_MAX_BYTES = Number(process.env.POOL_RELAY_UPLOAD_MAX_BYTES || 20 * 1024 * 1024);
+// Container Northflank hanya 256 MB RAM -> cache byte lampiran WAJIB dibatasi
+// TOTAL, bukan hanya per-file (tiap file besar = beberapa MB di Buffer + base64).
+const UPLOAD_MAX_BYTES = Number(process.env.POOL_RELAY_UPLOAD_MAX_BYTES || 8 * 1024 * 1024);
+const UPLOAD_TOTAL_MAX = Number(process.env.POOL_RELAY_UPLOAD_TOTAL_MAX || 24 * 1024 * 1024);
 const UPLOAD_JOBS = new Map();   // upId -> { ossUrl, objectKey, at }
 const UPLOAD_FILES = new Map();  // objectKey -> { bytes, mime, name, at }
 function uploadPrune() {
   const now = Date.now();
   for (const [k, v] of UPLOAD_JOBS) if (now - v.at > UPLOAD_TTL_MS) UPLOAD_JOBS.delete(k);
   for (const [k, v] of UPLOAD_FILES) if (now - v.at > UPLOAD_TTL_MS) UPLOAD_FILES.delete(k);
+  // Buang byte terlama sampai total di bawah batas (RAM container terbatas).
+  let total = 0;
+  for (const v of UPLOAD_FILES.values()) total += (v.bytes ? v.bytes.length : 0);
+  while (total > UPLOAD_TOTAL_MAX && UPLOAD_FILES.size) {
+    const oldest = UPLOAD_FILES.keys().next().value;
+    const rec = UPLOAD_FILES.get(oldest);
+    UPLOAD_FILES.delete(oldest);
+    total -= (rec && rec.bytes ? rec.bytes.length : 0);
+    log('cache lampiran penuh: buang file terlama (nama disamarkan)');
+  }
 }
 function registerUpload(upId, info) {
   uploadPrune();
