@@ -1656,6 +1656,12 @@ async function cloudPost(token, p, body) {
 // M4 memakai kuota M-Plan (weekly limit) yang tidak ada di credit type2 pool.
 // Kandidat akun M4: env pin > akun terverifikasi (state) > pool ranking.
 const M4_ACCOUNTS_FILE = path.join(DIR, 'm4-accounts.json');
+// D6 FIX: aktivator M-Plan (m4-activator.mjs) memakai STATE_FILE = <dir>/m4-accounts.json
+// dengan field {accounts, pinned, updatedAt, cursor, fleet}. Dulu pool-relay menulis
+// {accounts, at} ke file YANG SAMA -> setiap respons M4 sukses menghapus fleet,
+// cursor, dan pinned milik aktivator (aktivasi M4 hilang sendiri setelah request pertama).
+// Solusi: file terpisah untuk daftar akun yang SUDAH dilayani M4.
+const M4_SERVED_FILE = path.join(DIR, 'm4-served.json');
 // Aktivator M-Plan sisi server: verifikasi kuota + refresh token + pin otomatis.
 const activator = createActivator({
   dir: DIR, log, mask,
@@ -1897,6 +1903,8 @@ async function m4HasEntitlement() {
     const st = activator.status();
     const accountsWithMPlan = Number((st && st.accountsWithMPlan) || 0);
     let credits = 0;
+    let seedMPlan = false;
+    let seedMPlanPct = null;
     if (seed && seed.accessToken) {
       const gid = seed.gid || '';
       const h = Object.assign({ Authorization: 'Bearer ' + seed.accessToken, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.77' }, signHeaders('/backend/account/token_plan_credit', ''));
@@ -1904,9 +1912,36 @@ async function m4HasEntitlement() {
       const r = await fetch('https://platform.minimax.io/backend/account/token_plan_credit', { headers: h });
       const j = await r.json().catch(() => null);
       credits = Number((j && j.total_credits) || 0);
+      // D2 FIX: langganan M-Plan MURNI (kuota mingguan) TIDAK selalu menambah
+      // total_credits type-1. Kalau seed punya kuota M-Plan, seed itu entitled
+      // DAN layak jadi kandidat M4 -> probing coding_plan/remains (dengan
+      // X-Group-Id + parse model_remains top-level, sama seperti aktivator).
+      try {
+        const pq = '/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=desktop';
+        const rh = Object.assign({ Authorization: 'Bearer ' + seed.accessToken, accept: 'application/json', 'user-agent': 'MiniMax Code/3.1.77' }, signHeaders(pq, ''));
+        if (gid) rh['X-Group-Id'] = gid;
+        const rr = await fetch('https://platform.minimax.io' + pq, { headers: rh });
+        const rj = await rr.json().catch(() => null);
+        const rem = (rj && Array.isArray(rj.model_remains)) ? rj.model_remains
+          : (rj && rj.data && Array.isArray(rj.data.model_remains) ? rj.data.model_remains : []);
+        if (rem.length) {
+          let wp = null, unlimited = false;
+          for (const it of rem) {
+            if (!it || typeof it !== 'object') continue;
+            for (const k of ['current_weekly_remaining_percent', 'weekly_remaining_percent', 'current_weekly_percent', 'remaining_percent']) {
+              if (it[k] !== undefined && it[k] !== null && wp === null) wp = Number(it[k]);
+            }
+            if (it.current_weekly_status === 3 || it.weekly_status === 3) unlimited = true;
+          }
+          seedMPlan = unlimited || (wp !== null && wp > 0);
+          seedMPlanPct = wp;
+        }
+      } catch (e) { /* seed tanpa(group) -> biarkan credits yg jadi penentu */ }
     }
-    const has = credits > 0 || accountsWithMPlan > 0;
-    m4EntGate = { at: Date.now(), hasEntitlement: has, credits: credits, accountsWithMPlan: accountsWithMPlan };
+    // D1 FIX: entitlemen juga sah bila ada AKUN pool terverifikasi ber-M-Plan.
+    // st.accounts = akun hasil verifikasi aktivator (bukan cuma window terakhir).
+    const has = credits > 0 || accountsWithMPlan > 0 || seedMPlan;
+    m4EntGate = { at: Date.now(), hasEntitlement: has, credits: credits, accountsWithMPlan: accountsWithMPlan, seedMPlan: seedMPlan, seedMPlanPct: seedMPlanPct };
     return has;
   } catch (e) { return true; }
 }
@@ -1925,14 +1960,15 @@ let m4AccountsCache = null;
 function readM4Accounts() {
   if (m4AccountsCache) return m4AccountsCache;
   try {
-    const j = JSON.parse(fs.readFileSync(M4_ACCOUNTS_FILE, 'utf8'));
+    const j = JSON.parse(fs.readFileSync(M4_SERVED_FILE, 'utf8'));
     m4AccountsCache = (j && Array.isArray(j.accounts)) ? j.accounts.filter((e) => e && String(e).includes('@')) : [];
   } catch (e) { m4AccountsCache = []; }
   return m4AccountsCache;
 }
 function saveM4Accounts(list) {
   m4AccountsCache = list;
-  try { fs.writeFileSync(M4_ACCOUNTS_FILE, JSON.stringify({ accounts: list, at: Date.now() }, null, 2), 'utf8'); } catch (e) {}
+  // D6 FIX: tulis ke file TERPISAH, jangan sentuh m4-accounts.json milik aktivator.
+  try { fs.writeFileSync(M4_SERVED_FILE, JSON.stringify({ accounts: list, at: Date.now() }, null, 2), 'utf8'); } catch (e) {}
 }
 // Ringkasan akun yang dilayani M4 lewat KREDIT TOKEN PLAN type-1 ("Purchased")
 // tanpa M-Plan -> ini "type-2 menjadi type-1" di sisi relay: kredit yang dibeli
@@ -2150,7 +2186,19 @@ async function m4Upstream(path, upstreamBody, candidates) {
     }
     activator.recordUse(cred.email, res.status, '');
     markM4Account(cred.email);
-    return { status: res.status, res, text: '', account: cred.email };
+    // D10 FIX: laporkan model NYATA yang dilayani upstream. upstreamRes dipakai
+    // handleAnthropic/handleOpenAI untuk set header x-relay-model-actual, supaya
+    // header tidak pernah mengklaim M4 padahal upstream melayani model lain.
+    let actualModel = null;
+    try {
+      const ct = String(res.headers && res.headers.get && res.headers.get('content-type') || '').toLowerCase();
+      if (res.status === 200 && !upstreamBody.stream && ct.indexOf('json') !== -1) {
+        const clone = res.clone();
+        const j = await clone.json().catch(() => null);
+        if (j && j.model) actualModel = String(j.model);
+      }
+    } catch (e) {}
+    return { status: res.status, res, text: '', account: cred.email, actualModel: actualModel };
   }
   return last || { status: 502, res: null, text: '', account: null };
 }
@@ -2180,6 +2228,8 @@ async function handleAnthropic(req, res, opts) {
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
   let m4Account = null;
+  // D10 FIX: model yang BENAR-BENAR dilayani upstream (bukan yang diminta).
+  let m4ActualModel = null;
   if (useM4) {
     const entitled = await m4HasEntitlement();
     const r = entitled
@@ -2222,6 +2272,7 @@ async function handleAnthropic(req, res, opts) {
     }
     upstream = r.res;
     m4Account = r.account || null;
+    m4ActualModel = r.actualModel || null;
     try { res.setHeader('x-relay-model', String(model)); res.setHeader('x-relay-rule', rlDec.reason); } catch (e) {}
   } else {
     const r = await poolUpstream(upath, upstreamBody);
@@ -2251,7 +2302,9 @@ async function handleAnthropic(req, res, opts) {
         }
       }
     } catch (e) {}
-    try { res.setHeader('x-relay-model-actual', String(model)); } catch (e) {}
+    // D10 FIX: pakai model NYATA dari upstream (jj.model) bila ada; fallback
+    // ke model yang diminta relay hanya kalau upstream tidak menyatakannya.
+    try { res.setHeader('x-relay-model-actual', String(m4ActualModel || jj.model || model)); } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(txt);
   }
@@ -2290,6 +2343,8 @@ async function handleOpenAI(req, res, opts) {
   const upath = '/mavis/api/v1/llm/v1/messages';
   let upstream = null;
   let m4Account = null;
+  // D10 FIX: model yang BENAR-BENAR dilayani upstream (bukan yang diminta).
+  let m4ActualModel = null;
   if (useM4) {
     const entitled = await m4HasEntitlement();
     const r = entitled
@@ -2332,6 +2387,7 @@ async function handleOpenAI(req, res, opts) {
     }
     upstream = r.res;
     m4Account = r.account || null;
+    m4ActualModel = r.actualModel || null;
     try { res.setHeader('x-relay-model', String(model)); res.setHeader('x-relay-rule', rlDec.reason); } catch (e) {}
   } else {
     const r = await poolUpstream(upath, upstreamBody);
@@ -2367,7 +2423,8 @@ async function handleOpenAI(req, res, opts) {
       },
     };
     cors(res);
-    try { res.setHeader('x-relay-model-actual', String(model)); } catch (e) {}
+    // D10 FIX: model NYATA dari upstream (openaiShape.model) bila ada.
+    try { res.setHeader('x-relay-model-actual', String(m4ActualModel || openaiShape.model || model)); } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify(openaiShape));
   }
@@ -3344,7 +3401,21 @@ server.listen(PORT, HOST, () => {
         try {
           const rank = (poolRank() || []).map((a) => a.email).filter(Boolean);
           const st = activator.readState();
-          const cands = Array.from(new Set([...(st.accounts || []), ...rank]));
+          // D3 FIX: sumber kandidat = SELURUH ledger pool (accounts.env), bukan
+          // hanya credit-ranking (901 dari 1.900) -> akun tanpa ranking pun
+          // sempat dicek entitlemen M-Plan-nya.
+          let ledger = [];
+          try { ledger = (poolMod.readPoolAccounts(process.env.MM_ROTATE_ACCOUNTS) || {}).accounts || []; } catch (e) { ledger = []; }
+          const ledgerEmails = ledger.map((a) => String(a.email || '').trim().toLowerCase()).filter(Boolean);
+          const all = ledgerEmails.length ? ledgerEmails : rank;
+          // D8 FIX: SEED wajib jadi kandidat (dulu hanya di /m4/verify manual)
+          // -> seed ber-M-Plan diverifikasi + dipin otomatis oleh ticker.
+          const seed = await m4Seed();
+          const cands = Array.from(new Set([
+            ...(seed && seed.email ? [String(seed.email).trim().toLowerCase()] : []),
+            ...(st.accounts || []),
+            ...all,
+          ]));
           await activator.verify(cands);
         } catch (e) { log('aktivator M-Plan error: ' + ((e && e.message) || e)); }
       })();

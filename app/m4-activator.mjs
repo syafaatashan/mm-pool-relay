@@ -116,7 +116,11 @@ export function createActivator(opts) {
       }
       const unlimited = weeklyUnlimited || intervalUnlimited;
       const usable = unlimited || (weekly !== null && weekly > 0) || (weekly === null && interval !== null && interval > 0);
-      return { active: !!usable, hasQuota: true, unlimited, weeklyPct: weekly, intervalPct: interval, modelName, code, msg: String(br.status_msg || '') };
+      // D9 FIX: entri model_remains milik model LAIN (mis. hanya H3) tidak boleh
+      // dihitung sebagai "punya kuota M-Plan". Kalau nama model diketahui dan
+      // tidak mengandung M4/M3.1 -> abaikan sebagai kandidat M4.
+      const looksMPlan = !modelName || /m4/i.test(modelName);
+      return { active: !!usable && looksMPlan, hasQuota: usable && looksMPlan, unlimited, weeklyPct: weekly, intervalPct: interval, modelName, modelMatched: looksMPlan, code, msg: String(br.status_msg || '') };
     } catch (e) {
       return { active: false, hasQuota: false, error: String((e && e.message) || e).slice(0, 120) };
     }
@@ -225,7 +229,10 @@ export function createActivator(opts) {
     // Kandidat: akun terverifikasi + potongan pool yang dirotasi (cursor) supaya
     // semua akun pool tersisir bertahap, bukan hanya 12 pertama.
     const all = (candidates && candidates.length) ? candidates : st.accounts;
-    const WIN = 12;
+    // D5 FIX: jendela 12 akun/15 menit = 1,33% cakupan per tick -> satu putaran
+    // penuh atas 1.900 akun butuh ~40 jam. Naikkan ke 60 supaya putaran penuh
+    // < 8 jam (tick 15 menit x 32 tick). Env: POOL_RELAY_M4_WIN.
+    const WIN = Number(process.env.POOL_RELAY_M4_WIN || 60);
     const start = Number(st.cursor || 0) % Math.max(1, all.length);
     const list = [];
     for (let i = 0; i < Math.min(WIN, all.length); i++) list.push(all[(start + i) % all.length]);
@@ -237,6 +244,8 @@ export function createActivator(opts) {
       if (!tok) continue;
       const gid = await groupOf(tok);
       const q = await quotaOf(tok, gid);
+      // D7 FIX: simpan gid per akun di fleet -> kandidat M4 bisa mengirim X-Group-Id.
+      if (gid) { fleet[email] = Object.assign({}, fleet[email] || {}, { gid }); }
       if (q.hasQuota) {
         found.push({ email, quota: q });
         const prev = fleet[email] || {};
@@ -266,8 +275,23 @@ export function createActivator(opts) {
       }
     }
     found.sort((a, b) => (b.quota.weeklyPct || 0) - (a.quota.weeklyPct || 0));
-    const pinned = found[0] || null;
-    const accounts = found.map((f) => f.email);
+    // D4 FIX: st.accounts hanya berisi hasil window tick INI (12-60 akun),
+    // jadi overwrite st.accounts = hasil tick -> akun terverifikasi(lenyap)
+    // dan 'activated' flip-flop tiap tick. Gabungkan dengan akun terverifikasi
+    // sebelumnya (yang masih punya kuota di fleet) supaya status stabil.
+    const prevOk = (st.accounts || []).filter((e) => {
+      const f = fleet[e] || {};
+      if (f.noSubscription) return false;
+      if (f.creditBacked && Number(f.credits || 0) > 0) return true;
+      if (f.unlimited) return true;
+      return f.weeklyPct !== null && f.weeklyPct !== undefined && Number(f.weeklyPct) > 0;
+    });
+    const accounts = Array.from(new Set([...prevOk, ...found.map((f) => f.email)]));
+    // pinned: pakai yang terbaik DARI GABUNGAN (bukan cuma window ini).
+    const pinnedEmail = found.length ? found[0].email : (accounts.length ? accounts[0] : null);
+    const pinned = pinnedEmail
+      ? (found.find((f) => f.email === pinnedEmail) || { email: pinnedEmail, quota: (fleet[pinnedEmail] || {}) })
+      : null;
     writeState({ accounts, pinned: pinned ? { email: pinned.email, quota: pinned.quota, checkedAt: Date.now() } : null, updatedAt: Date.now(), cursor, fleet });
     lastVerify = Date.now();
     return { accounts, pinned, cursor };
@@ -279,10 +303,14 @@ export function createActivator(opts) {
     const fleet = fleetOf(st);
     const out = [];
     const seen = new Set();
+    // D7 FIX: sertakan gid per kandidat. Tanpa X-Group-Id, upstream menolak
+    // (403 / "not belong to group") walau akunnya sah ber-M-Plan.
+    const gidCache = {};
     const add = (email, token) => {
       if (!email || !token || seen.has(email)) return;
       seen.add(email);
-      out.push({ email, token });
+      const prev = fleet[email] || {};
+      out.push({ email, token, gid: prev.gid || '' });
     };
     // 1) fleet: skor kuota tertinggi
     for (const r of rankFleet(st)) {
