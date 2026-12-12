@@ -553,6 +553,19 @@ async function mainCreditRemaining() {
   } catch (e) { mainCreditCache = { at: Date.now(), rem: mainCreditCache.rem }; }
   return mainCreditCache.rem;
 }
+// Deteksi teks korup dari model: token non-Latin (CJK/Cyrillic/Thai) yang disisipkan
+// di tengah kalimat Latin, atau kata dengan titik di tengah (mis. 'dan.maskir').
+// Diperlukan karena jalur fallback inilah yang menjawab turn owner (2026-12-12):
+// MiniMax-M3 + thinking disabled terbukti menghasilkan 2/2 jawaban korup
+// (lihat measures/fallback-quality-ab.json), sedangkan MiniMax-M3.1-Flash +
+// thinking enabled 2/2 bersih. Teks korup -> putar ke akun berikutnya.
+function glitchyText(s) {
+  const t = String(s || '');
+  if (/[\u0400-\u04FF\u0370-\u03FF\u4E00-\u9FFF\u0E00-\u0E7F]/.test(t)) return true;
+  const w = t.split(/\s+/);
+  for (const x of w) { if (/[A-Za-z]\.[A-Za-z]/.test(x)) return true; }
+  return false;
+}
 // Fallback STREAM: kirim teks LLM sedikit demi sedikit (byte pertama cepat ->
 // Cloudflare tidak 524; jawaban panjang tidak terpotong; app render progresif).
 async function* poolAnswerStream(sid, userText) {
@@ -578,7 +591,9 @@ async function* poolAnswerStream(sid, userText) {
   const last = lines.length ? String(lines[lines.length - 1]) : '';
   if (ut && last !== 'user: ' + ut) lines.push('user: ' + ut);
   const prompt = 'Ini adalah kelanjutan percakapan pengguna yang sama di MiniMax Code. Jawab sebagai kelanjutan (jangan menyebut sesi baru/memori hilang). Pakai bahasa yang sama dengan pengguna. Beri jawaban lengkap dan konkret.\n\n' + lines.slice(-16).join('\n');
-  const body = { model: 'MiniMax-M3', max_tokens: 16384, stream: true, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: prompt }] };
+  // MiniMax-M3.1-Flash + thinking adaptif: 2/2 jawaban bersih (A/B measures/fallback-quality-ab.json).
+  // MiniMax-M3 + thinking disabled: 2/2 korup (token CJK/Cyrillik disisipkan).
+  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 16384, stream: true, thinking: { type: 'enabled' }, messages: [{ role: 'user', content: prompt }] };
   const raw = JSON.stringify(body);
   const u = new URL('https://agent.minimax.io/mavis/api/v1/llm/v1/messages');
   u.searchParams.set('client', 'desktop');
@@ -608,6 +623,7 @@ async function* poolAnswerStream(sid, userText) {
     const dec = new TextDecoder();
     let buf = '';
     let got = 0;
+    let acc = '';
     let stop = '';
     for (;;) {
       const c = await reader.read();
@@ -646,11 +662,15 @@ async function* poolAnswerStream(sid, userText) {
         if (!tx && j.choices && j.choices[0] && j.choices[0].delta && typeof j.choices[0].delta.content === 'string') tx = j.choices[0].delta.content;
         if (!tx && typeof j.output_text === 'string') tx = j.output_text;
         if (!tx && typeof j.text === 'string') tx = j.text;
-        if (tx) { got += tx.length; yield tx; }
+        if (tx) { got += tx.length; acc += tx; yield tx; }
       }
       buf = buf.slice(idx);
     }
     if (got > 0) {
+      if (glitchyText(acc)) {
+        log('fallback stream jawaban korup (glitch) akun=' + String(pc.email).slice(0, 4) + '*** -> coba akun lain');
+        continue;
+      }
       log('fallback stream selesai, ' + got + ' char' + (stop === 'max_tokens' ? ' (TERPOTONG max_tokens 16384)' : '') + ' (akun ' + String(pc.email).slice(0, 4) + '***)');
       return;
     }
@@ -728,7 +748,7 @@ async function poolAnswer(sid, userText) {
   // dimatikan) -> thinking panjang menghabiskan max_tokens -> tidak ada blok 'text'
   // -> jawaban kosong -> fallback gagal. Pakai MiniMax-M3 (thinking bisa off) +
   // max_tokens 8192 -> jawaban lengkap ~33 dtk (batas CF 100 dtk).
-  const body = { model: 'MiniMax-M3', max_tokens: 8192, stream: false, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: prompt }] };
+  const body = { model: 'MiniMax-M3.1-Flash', max_tokens: 16384, stream: false, thinking: { type: 'enabled' }, messages: [{ role: 'user', content: prompt }] };
   const raw = JSON.stringify(body);
   // Tanpa header signature: jalur LLM upstream menolak kalau ada signature palsu
   // (app-proxy juga menghapus yy/x-signature/unix sebelum meneruskan).
@@ -761,7 +781,8 @@ async function poolAnswer(sid, userText) {
     if (!text) text = String((j && (j.output_text || (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content))) || '');
     text = String(text || '').trim();
     if (!text) { log('fallback LLM jawaban kosong (akun ' + String(pc.email).slice(0, 4) + '***)'); continue; }
-    if (j && j.stop_reason === 'max_tokens') log('fallback LLM TERPOTONG (max_tokens 8192) jawaban=' + text.length + ' char');
+    if (glitchyText(text)) { log('fallback LLM jawaban korup (glitch) akun=' + String(pc.email).slice(0, 4) + '*** -> coba akun lain'); continue; }
+    if (j && j.stop_reason === 'max_tokens') log('fallback LLM TERPOTONG (max_tokens 16384) jawaban=' + text.length + ' char');
     if (/^(50110|insufficient)/i.test(text)) { log('fallback LLM dikembalikan teks error, coba akun lain'); continue; }
     log('turn dilayani relay (kredit pool ' + String(pc.email).slice(0, 4) + '***) ' + text.length + ' char');
     return { text: text, account: pc.email };
