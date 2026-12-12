@@ -2287,8 +2287,12 @@ async function handleAnthropic(req, res, opts) {
   if (!body.stream) {
     cors(res);
     const txt = await upstream.text();
+    // D11 FIX: jj di-hoist ke luar blok try. SebelumnyaJJ hanya hidup di dalam
+    // blok try, lalu dipakai lagi di setHeader di bawah -> ReferenceError yang
+    // tertelan catch -> header x-relay-model-actual hilang diam-diam.
+    let jj = null;
     try {
-      const jj = JSON.parse(txt);
+      jj = JSON.parse(txt);
       if (jj && jj.usage) {
         const um = usageMeter.record({ tenant: tenant, model: jj.model || model, usage: jj.usage, account: m4Account, source: 'relay' });
         res.setHeader('x-relay-usage-cost', String(um.cost));
@@ -2304,7 +2308,7 @@ async function handleAnthropic(req, res, opts) {
     } catch (e) {}
     // D10 FIX: pakai model NYATA dari upstream (jj.model) bila ada; fallback
     // ke model yang diminta relay hanya kalau upstream tidak menyatakannya.
-    try { res.setHeader('x-relay-model-actual', String(m4ActualModel || jj.model || model)); } catch (e) {}
+    try { res.setHeader('x-relay-model-actual', String(m4ActualModel || (jj && jj.model) || model)); } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(txt);
   }
@@ -2424,7 +2428,7 @@ async function handleOpenAI(req, res, opts) {
     };
     cors(res);
     // D10 FIX: model NYATA dari upstream (openaiShape.model) bila ada.
-    try { res.setHeader('x-relay-model-actual', String(m4ActualModel || openaiShape.model || model)); } catch (e) {}
+    try { res.setHeader('x-relay-model-actual', String(m4ActualModel || (aj && aj.model) || openaiShape.model || model)); } catch (e) {}
     res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify(openaiShape));
   }
