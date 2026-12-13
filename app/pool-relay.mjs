@@ -2853,6 +2853,9 @@ async function handle(req, res) {
       apiRotate: API_ROTATE,
       apiAccountsUsed: usedPool.size,
       appSessionsMapped: Object.keys(appSessions).length,
+      // Sinyal deploy: jumlah sesi yang dicatat relay sebagai milik relay/owner.
+      // (0 = belum ada sesi yang dilayani relay-owned; >0 = jalur J3 aktif.)
+      relayOwnedSessions: Object.keys(relayOwnedSessions).length,
       mergeAccounts: Number(process.env.POOL_RELAY_MERGE_ACCOUNTS || 6),
     });
   }
