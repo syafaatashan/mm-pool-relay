@@ -540,6 +540,83 @@ function relayStoreAdd(sid, role, content) {
   saveRelayStore();
 }
 function relayStoreGet(sid) { return relayStore[String(sid)] || []; }
+// ---------- STATE MILIK RELAY (pemilik sesi + snapshot history) ----------
+// FAKTA (terbukti live 2026-12-13): upstream MEMILIKI sesi cloud pada akun yang
+// membuatnya. Akun lain -> 1406010061 'session ownership denied' (GET: HTTP 200
+// + base_resp.status_code=1406010061; POST turn: HTTP 403). Karena itu relay
+// harus ingat sendiri:
+//  (a) sesi mana milik akun owner / milik akun pool mana,
+//  (b) snapshot history sesi -> percakapan tetap nyambung walau kredensial
+//      owner kedaluwarsa (ownerTokenValid=false -> mainOwns selalu false).
+const RELAY_OWNED_FILE = path.join(DIR, 'relay-owned-sessions.json');
+let relayOwnedSessions = {};
+try { relayOwnedSessions = JSON.parse(fs.readFileSync(RELAY_OWNED_FILE, 'utf8')) || {}; } catch (e) { relayOwnedSessions = {}; }
+function saveRelayOwnedSessions() { try { fs.writeFileSync(RELAY_OWNED_FILE, JSON.stringify(relayOwnedSessions)); } catch (e) {} }
+function markRelayOwnedSession(sid, who) {
+  const k = String(sid || '');
+  if (!k) return;
+  const v = String(who || 'owner');
+  if (relayOwnedSessions[k] === v) return;
+  relayOwnedSessions[k] = v;
+  saveRelayOwnedSessions();
+}
+function relayOwnedSession(sid) {
+  const k = String(sid || '');
+  if (!k) return false;
+  if (relayOwnedSessions[k]) return true;
+  if ((relayStore[k] || []).length) return true;
+  return false;
+}
+const RELAY_HIST_FILE = path.join(DIR, 'app-relay-history.json');
+let relayHistory = {};
+try { relayHistory = JSON.parse(fs.readFileSync(RELAY_HIST_FILE, 'utf8')) || {}; } catch (e) { relayHistory = {}; }
+function saveRelayHistory() { try { fs.writeFileSync(RELAY_HIST_FILE, JSON.stringify(relayHistory)); } catch (e) {} }
+function snapshotHistory(sid, lines) {
+  const k = String(sid || '');
+  if (!k || !lines || !lines.length) return;
+  const arr = relayHistory[k] || (relayHistory[k] = []);
+  for (const l of lines) arr.push({ role: l.role, content: String(l.content || '').slice(0, 60000), ts: Date.now() });
+  while (arr.length > 60) arr.shift();
+  saveRelayHistory();
+}
+function historySnapshot(sid) { return relayHistory[String(sid || '')] || []; }
+// Cari akun yang MEMILIKI sesi sid lewat probe GET (tanpa kredit).
+// Kalau tidak ada akun pool yang memiliki sesi itu -> sesi milik akun luar pool
+// (umumnya akun owner) dan TIDAK BOLEH ditagih ke akun pool mana pun
+// (upstream pasti balas 1406010061).
+async function claimSessionOwner(sid) {
+  const key = String(sid || '');
+  if (!key) return null;
+  const mapped = appSessions[key] || sessionOwners[key];
+  if (mapped) {
+    const rec = tokenRaw(mapped);
+    if (rec) { markRelayOwnedSession(key, mapped); return rec; }
+  }
+  const n = Number(process.env.POOL_RELAY_CLAIM_PROBE || 8);
+  const tokens = poolTokens() || {};
+  const list = [];
+  for (const email of Object.keys(tokens)) {
+    if (String(email).toLowerCase() === OWNER_EMAIL) continue; // owner bukan payer
+    const rec = tokens[email];
+    if (!rec || !rec.accessToken) continue;
+    list.push({ email: String(email), token: rec.accessToken });
+    if (list.length >= n) break;
+  }
+  for (const c of list) {
+    try {
+      const r = await cloudGet(c.token, '/minimax-cloud/api/v1/session/' + encodeURIComponent(key) + '?client=desktop');
+      const br = (r && r.json && r.json.base_resp) || {};
+      const code = Number(br.status_code || 0);
+      if (code === 0 && r && r.json && r.json.session) {
+        markRelayOwnedSession(key, c.email);
+        try { recordSession(key, c.email); } catch (e) {}
+        return { email: c.email, token: c.token };
+      }
+    } catch (e) {}
+  }
+  markRelayOwnedSession(key, 'foreign');
+  return null;
+}
 // ---------- UPLOAD LAMPIRAN (file/gambar) ----------
 // Alur terbukti 2026-12-12:
 //  1) SPA POST /minimax-cloud/api/v1/uploads/prepare -> upstream balas
@@ -680,8 +757,18 @@ async function* poolAnswerStream(sid, userText, atts) {
         const t = String((m && m.msg_content) || '').trim();
         if (t && !/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) lines.push(role + ': ' + t);
       }
+      // Snapshot history ke state relay -> percakapan owner tetap nyambung
+      // walau kredensial owner basi (ownerTokenValid=false).
+      try { snapshotHistory(sid, msgs.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.msg_content || '').trim()).map((m) => ({ role: m.role, content: String(m.msg_content || '').trim() }))); } catch (e) {}
     }
   } catch (e) {}
+  // Fallback history: snapshot milik relay (dipakai kalau fetch upstream gagal).
+  if (!lines.length) {
+    for (const m of historySnapshot(sid)) {
+      const t = String(m.content || '').trim();
+      if (t) lines.push(m.role + ': ' + t);
+    }
+  }
   for (const m of relayStoreGet(sid)) {
     const t = String(m.content || '').trim();
     if (t && !/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) lines.push(m.role + ': ' + t);
@@ -802,6 +889,7 @@ async function mainOwnsSession(sid) {
   if (!uc) {
     const own = localOwner();
     MAIN_OWNS_CACHE.set(String(sid), { own: own, at: Date.now() });
+    if (own) markRelayOwnedSession(sid, OWNER_EMAIL);
     return own;
   }
   try {
@@ -811,6 +899,9 @@ async function mainOwnsSession(sid) {
     // 401 = token owner basi -> fakta upstream tidak bisa dipakai -> fakta lokal.
     const own = (r.status === 401 || r.status === 403) ? localOwner() : (code === 0 && !!(r.json && r.json.session));
     MAIN_OWNS_CACHE.set(String(sid), { own: own, at: Date.now() });
+    // Bukti kepemilikan yang sahih -> simpan di state relay (bertahan walau
+    // kredensial owner basi di kemudian hari).
+    if (own) markRelayOwnedSession(sid, OWNER_EMAIL);
     return own;
   } catch (e) {
     const own = localOwner();
@@ -836,8 +927,16 @@ async function poolAnswer(sid, userText, atts) {
         if (/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) continue;
         lines.push(role + ': ' + t);
       }
+      try { snapshotHistory(sid, msgs.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.msg_content || '').trim()).map((m) => ({ role: m.role, content: String(m.msg_content || '').trim() }))); } catch (e) {}
     }
   } catch (e) {}
+  // Fallback history: snapshot milik relay (dipakai kalau fetch upstream gagal).
+  if (!lines.length) {
+    for (const m of historySnapshot(sid)) {
+      const t = String(m.content || '').trim();
+      if (t) lines.push(m.role + ': ' + t);
+    }
+  }
   for (const m of relayStoreGet(sid)) {
     const t = String(m.content || '').trim();
     if (t && !/^(50110|1008|insufficient|request failed|error)\b/i.test(t)) lines.push(m.role + ': ' + t);
@@ -1609,6 +1708,11 @@ const APP_CTX = {
   poolAnswerStream: (sid, userText, atts) => poolAnswerStream(sid, userText, atts),
   relayStoreAdd: (sid, role, content) => relayStoreAdd(sid, role, content),
   relayStoreGet: (sid) => relayStoreGet(sid),
+  // State milik relay: peta pemilik sesi + snapshot history (lihat 1406010061).
+  relayOwnedSession: (sid) => relayOwnedSession(sid),
+  markRelayOwnedSession: (sid, who) => markRelayOwnedSession(sid, who),
+  claimSessionOwner: (sid) => claimSessionOwner(sid),
+  historySnapshot: (sid) => historySnapshot(sid),
   // Album upload: app-proxy mendaftarkan id -> alamat storage + object_key.
   registerUpload: (upId, info) => registerUpload(upId, info),
   // Kredensial owner tanpa batas sesi (dipakai endpoint giving).

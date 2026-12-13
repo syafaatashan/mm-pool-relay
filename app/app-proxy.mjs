@@ -658,7 +658,16 @@ export async function handleAppProxy(req, res, url, ctx) {
     // Sesi milik akun OWNER (akun login relay). Fakta lokal: peta sesi relay
     // (app-proxy-sessions.json) menyebut akun owner sebagai pemilik sesi ini.
     // ownerSession = sesi yang kredensial owner-nya TIDAK BOLEH jadi payer.
-    const ownerSession = mainOwns || !!(ctx.isOwnerSession && await ctx.isOwnerSession(sid));
+    // Sumber fakta kepemilikan sesi, dari yang paling sahih:
+    //  1) mainOwns = upstream menyetujui sesi ini milik akun utama.
+    //  2) isOwnerSession = peta lokal relay (app-proxy-sessions/app-session-owners).
+    //  3) relayOwnedSession = PETA MILIK RELAY (relay-owned-sessions.json).
+    // Sumber (3) wajib: kredensial owner bisa kedaluwarsa (live 2026-12-13:
+    // ownerTokenValid=false tanpa refresh token) -> mainOwns selalu false ->
+    // sesi owner dianggap 'milik pool' -> turn dikirim ke akun pool yang bukan
+    // pemilik -> upstream balas 1406010061 'session ownership denied'.
+    const relayOwned = !!(ctx.relayOwnedSession && await ctx.relayOwnedSession(sid));
+    const ownerSession = mainOwns || !!(ctx.isOwnerSession && await ctx.isOwnerSession(sid)) || relayOwned;
     // Kredensial owner = identitas + pembaca history. Untuk sesi owner (turn),
     // owner cred tidak boleh masuk daftar kandidat payer.
     const owner = ownerSession ? null : await ctx.ownerCred(sid);
@@ -673,7 +682,24 @@ export async function handleAppProxy(req, res, url, ctx) {
     // kosong -> 503 "tidak ada akun pool tersedia" (terbukti 4x di relay.log,
     // 2026-12-12 01:30 & 12:51).
     const isTurnPost = method === 'POST' && (/\/message$/.test(url.pathname) || /\/turn-continuation$/.test(url.pathname));
-    if (isTurnPost && ownerSession && ctx.mainCreditRemaining && ctx.poolAnswer) {
+    // TAHAP 1 (claim): kalau pemilik sesi belum diketahui, cari lewat probe GET
+    // (TANPA kredit). Akun yang bisa GET sesi tanpa 'ownership denied' =
+    // akun yang memiliki sesi itu. Ini menutup kasus 'turn pertama sesi pool
+    // -> 502/403' (terbukti 2026-12-13: probe acak tidak pernah kena pemiliknya).
+    let claimCred = null;
+    let foreignSession = false;
+    if (isTurnPost && !ownerSession && !owner) {
+      claimCred = ctx.claimSessionOwner ? await ctx.claimSessionOwner(sid) : null;
+      if (!claimCred) {
+        // Tidak ada akun pool yang memiliki sesi ini -> sesi milik akun luar
+        // pool (umumnya akun owner). Akun pool TIDAK BOLEH jadi payer turn ini.
+        foreignSession = true;
+        if (ctx.log) ctx.log('FOREIGN-SESSION ' + String(sid).slice(0, 10) + ' -> dilayani relay-owned (kredit pool)');
+      } else if (ctx.log) {
+        ctx.log('SESSION-CLAIM ' + String(sid).slice(0, 10) + ' -> ' + acctLabel(claimCred.email));
+      }
+    }
+    if (isTurnPost && (ownerSession || foreignSession) && ctx.mainCreditRemaining && ctx.poolAnswer) {
       try {
         {
           const rem = await ctx.mainCreditRemaining();
@@ -695,12 +721,14 @@ export async function handleAppProxy(req, res, url, ctx) {
               const done = sendPoolTurnStream(res, utxt, gen, 'pool-rotating');
               done.then((full) => {
                 if (full && ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', full); }
+                if (full && ctx.markRelayOwnedSession) ctx.markRelayOwnedSession(sid, 'owner');
               }).catch(() => {});
               return true;
             }
             const ans = await ctx.poolAnswer(sid, utxt, atts);
             if (ans && ans.text) {
               if (ctx.relayStoreAdd) { ctx.relayStoreAdd(sid, 'user', utxt); ctx.relayStoreAdd(sid, 'assistant', ans.text); }
+              if (ctx.markRelayOwnedSession) ctx.markRelayOwnedSession(sid, 'owner');
               if (ctx.log) ctx.log('FALLBACK-POOL turn ' + String(sid).slice(0, 10) + ' mainOwns=' + (mainOwns ? 'Y' : 'N') + ' sisa_kredit_utama=' + Number(rem || 0).toFixed(2));
               return sendPoolTurn(res, utxt, ans.text, ans.account);
             }
@@ -708,14 +736,21 @@ export async function handleAppProxy(req, res, url, ctx) {
         }
       } catch (e) { if (ctx.log) ctx.log('WARN fallback pool: ' + String((e && e.message) || e).slice(0, 90)); }
     }
-    if (ownerSession) {
-      // Sesi milik akun OWNER. Kredensial owner TIDAK boleh jadi payer: kredit
-      // owner 0 -> upstream 402 'insufficient balance'; token basi -> 401
-      // invalid_token (bug owner 2026-12-12 08:29). Jawaban turn dilayani
-      // relay lewat poolAnswer (kredit pool code, atas nama relay).
+    if (ownerSession || foreignSession) {
+      // Sesi milik akun OWNER (atau sesi milik akun luar pool). Kredensial owner
+      // TIDAK boleh jadi payer: kredit owner 0 -> upstream 402 'insufficient
+      // balance'; token basi -> 401 invalid_token (bug owner 2026-12-12 08:29).
+      // Jawaban turn dilayani relay lewat poolAnswer (kredit pool code).
       if (isTurnPost) {
         if (ctx.log) ctx.log('OWNER-TURN-NO-PAYER ' + String(sid).slice(0, 10));
-        candidates.push(...(await ctx.candidateCreds(2)));
+        // Akun pool TIDAK bisa jadi payer turn sesi ini: upstream akan membalas
+        // 1406010061 'session ownership denied'. Jadi kalau fallback relay-owned
+        // gagal -> error yang JELAS, bukan 403 yang menyesatkan.
+        if (!candidates.length) {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { type: 'owner_session_relay_fallback_failed', message: 'turn sesi owner tidak bisa dilayani relay-owned (kredit pool)' }, statusInfo: { code: 0, httpCode: 0, message: 'ok' } }));
+          return true;
+        }
       } else if (userCred) {
         // History/metadata sesi owner -> dibaca dengan kredensial owner (tanpa kredit).
         candidates.push(userCred);
@@ -733,9 +768,17 @@ export async function handleAppProxy(req, res, url, ctx) {
       if (isTurnPost) {
         // Kredensial owner tidak boleh jadi payer turn -> pakai akun pool.
         if (ctx.log) ctx.log('TURN-NO-OWNER-PAYER ' + String(sid).slice(0, 10));
-        const pc = await ctx.poolCred();
-        if (pc) candidates.push(pc);
-        candidates.push(...(await ctx.candidateCreds(2)));
+        // Tahap 1 (claim probe) sudah jalan di atas:
+        //  - claimCred -> akun yang benar-benar memiliki sesi (turn diptoh).
+        //  - foreignSession -> sesi milik akun luar pool: TIDAK boleh ditagih
+        //    ke pool (pasti 1406010061) -> dilayani relay-owned saja.
+        if (claimCred) {
+          candidates.push(claimCred);
+        } else if (!foreignSession) {
+          const pc = await ctx.poolCred();
+          if (pc) candidates.push(pc);
+          candidates.push(...(await ctx.candidateCreds(2)));
+        }
       } else {
         // Sesi milik akun utama -> pakai akun utama (kredit dia sendiri, bukan pool).
         candidates.push(userCred);
